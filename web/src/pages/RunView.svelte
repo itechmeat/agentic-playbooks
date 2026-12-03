@@ -89,6 +89,7 @@
   import { canResume, pauseLine } from '../lib/pause'
   import { releasedLine, withRetryBadges } from '../lib/retrywait'
   import RunDriveNotes from '../lib/RunDriveNotes.svelte'
+  import RunRepair from '../lib/RunRepair.svelte'
   import { pageControls } from '../lib/nextactions'
   import ReviewPanel from '../lib/ReviewPanel.svelte'
   import { toast } from 'svelte-sonner'
@@ -648,6 +649,7 @@
             <pre class="m-0 mt-1 max-h-48 overflow-auto text-xs break-words whitespace-pre-wrap">{detail.failure_reason}</pre>
           </div>
         {/if}
+        <RunRepair repair={detail.repair} />
 
         {#if steps.length}
           <ol class="steps" aria-label="Steps">

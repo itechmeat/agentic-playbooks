@@ -52,6 +52,21 @@ Problems the subagent saw and did not fix, and what a person should check, go in
 /// hands a task to the host carries this text verbatim.
 pub const EXECUTION_CONTRACT: &str = crate::host_task_contract!();
 
+/// The duty of the agent that drives a run when the run ends failed, as a
+/// string literal, so the MCP tool descriptions can `concat!` it into their
+/// static text. Use [`DRIVER_REPAIR_CONTRACT`] everywhere else: the
+/// `run_wait` instruction of a failed run and `apb wait` print it.
+#[macro_export]
+macro_rules! driver_repair_contract {
+    () => {
+        "When a run you drive ends failed, repairing it is your job: read repair and failure_reason, find the cause from the node's output, then patch the playbook with playbook_update and run it again with continued_from, or re-run the node (or a step of repair.fed_by) with run_resume from_node when the definition need not change. When the cause is in apb itself, report it as docs/FEEDBACK-LOOP.md says. Ask the person only for decisions that are theirs: trust of a changed script, consent, a budget."
+    };
+}
+
+/// The driver's duty when a run it drives ends failed (see
+/// [`driver_repair_contract!`]).
+pub const DRIVER_REPAIR_CONTRACT: &str = crate::driver_repair_contract!();
+
 /// The directory under a run that holds its host tasks.
 pub const TASKS_DIR: &str = "tasks";
 const PROMPT_FILE: &str = "prompt.md";
@@ -263,6 +278,51 @@ pub struct PendingHostTask {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub prompt_withheld: Option<String>,
+    /// The other nodes whose latest execution before the task was requested
+    /// ended `failed` or `timed_out`, node and status only: a task is
+    /// handed over unredacted, so no output text. Absent when none failed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<Vec<FailedBefore>>", optional))]
+    pub failed_before: Vec<FailedBefore>,
+    /// [`FAILURE_NOTE`] whenever `failed_before` is not empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub failure_note: Option<String>,
+}
+
+/// A node that failed before a host task was requested
+/// ([`PendingHostTask::failed_before`]).
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedBefore {
+    pub node: String,
+    /// `failed` or `timed_out`.
+    pub status: String,
+}
+
+/// What a host task with earlier failures says about them.
+pub const FAILURE_NOTE: &str = "Earlier nodes of this run failed (failed_before), and the run went on because the playbook routes those failures. Do the task as asked and do not report a failed node as passed.";
+
+/// The nodes other than `node` whose latest `node_finished` before `seq`
+/// (the task's `host_task_requested`) is `failed` or `timed_out`, in the
+/// order they last finished.
+fn failed_before(events: &[Event], node: &str, seq: u64) -> Vec<FailedBefore> {
+    let mut latest: Vec<(String, String)> = Vec::new();
+    for e in events.iter().take_while(|e| e.seq < seq) {
+        if let EventPayload::NodeFinished {
+            node: n, status, ..
+        } = &e.payload
+            && n != node
+        {
+            latest.retain(|(m, _)| m != n);
+            latest.push((n.clone(), status.clone()));
+        }
+    }
+    latest
+        .into_iter()
+        .filter(|(_, status)| matches!(status.as_str(), "failed" | "timed_out"))
+        .map(|(node, status)| FailedBefore { node, status })
+        .collect()
 }
 
 impl PendingHostTask {
@@ -515,7 +575,17 @@ fn pending_task(run_dir: &Path, events: &[Event], task_id: &str) -> Option<Pendi
     let dir = task_dir(run_dir, task_id);
     let dir = std::path::absolute(&dir).unwrap_or(dir);
     let path_of = |file: &str| dir.join(file).to_string_lossy().into_owned();
+    let requested_seq = events
+        .iter()
+        .rev()
+        .find(|e| {
+            matches!(&e.payload, EventPayload::HostTaskRequested { task_id: t, .. } if t == task_id)
+        })
+        .map_or(u64::MAX, |e| e.seq);
+    let failed_before = failed_before(events, &record.node, requested_seq);
     Some(PendingHostTask {
+        failure_note: (!failed_before.is_empty()).then(|| FAILURE_NOTE.to_string()),
+        failed_before,
         run_id: run_dir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -833,6 +903,100 @@ mod tests {
         let sentences = EXECUTION_CONTRACT.matches(". ").count() + 1;
         assert!((2..=6).contains(&sentences), "{sentences} sentences");
         assert!(!EXECUTION_CONTRACT.contains(['\u{2014}', '!', '\n']));
+    }
+
+    /// The pending task `id` of node `node`, requested after `before`.
+    fn pending_after(before: Vec<EventPayload>, after: Vec<EventPayload>) -> PendingHostTask {
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path();
+        let id = allocate(run, "report").unwrap();
+        write_task(run, &record(&id, "report"), "do it", None).unwrap();
+        let mut events: Vec<Event> = before
+            .into_iter()
+            .enumerate()
+            .map(|(i, payload)| Event {
+                seq: i as u64,
+                ts: 1,
+                payload,
+            })
+            .collect();
+        events.push(requested(events.len() as u64, &id, "report"));
+        for payload in after {
+            events.push(Event {
+                seq: events.len() as u64,
+                ts: 1,
+                payload,
+            });
+        }
+        pending_tasks(run, &events).remove(0)
+    }
+
+    fn finished(node: &str, status: &str) -> EventPayload {
+        EventPayload::node_finished(node, status, 1, "token sk-very-secret-output")
+    }
+
+    #[test]
+    fn a_pending_task_names_the_failures_before_it() {
+        let task = pending_after(
+            vec![
+                finished("lint", "failed"),
+                finished("build", "timed_out"),
+                finished("lint", "failed"),
+                finished("ok", "succeeded"),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            task.failed_before,
+            vec![
+                FailedBefore {
+                    node: "build".into(),
+                    status: "timed_out".into()
+                },
+                FailedBefore {
+                    node: "lint".into(),
+                    status: "failed".into()
+                },
+            ]
+        );
+        assert_eq!(task.failure_note.as_deref(), Some(FAILURE_NOTE));
+        // A failure a later success replaced is not named.
+        let task = pending_after(
+            vec![finished("lint", "failed"), finished("lint", "succeeded")],
+            vec![],
+        );
+        assert!(task.failed_before.is_empty());
+    }
+
+    #[test]
+    fn a_pending_task_without_earlier_failures_has_no_failed_before() {
+        let task = pending_after(vec![finished("plan", "succeeded")], vec![]);
+        assert!(task.failed_before.is_empty());
+        assert_eq!(task.failure_note, None);
+        let json = serde_json::to_value(&task).unwrap();
+        assert!(json.get("failed_before").is_none(), "{json}");
+        assert!(json.get("failure_note").is_none(), "{json}");
+    }
+
+    #[test]
+    fn a_failure_after_the_request_is_not_named() {
+        let task = pending_after(vec![], vec![finished("sibling", "failed")]);
+        assert!(task.failed_before.is_empty());
+        // Nor the task's own node.
+        let task = pending_after(vec![finished("report", "failed")], vec![]);
+        assert!(task.failed_before.is_empty());
+    }
+
+    #[test]
+    fn failed_before_carries_no_output_text() {
+        let task = pending_after(vec![finished("lint", "failed")], vec![]);
+        let json = serde_json::to_string(&task.failed_before).unwrap();
+        assert_eq!(json, r#"[{"node":"lint","status":"failed"}]"#);
+        assert!(
+            !serde_json::to_string(&task)
+                .unwrap()
+                .contains("sk-very-secret")
+        );
     }
 
     #[test]

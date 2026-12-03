@@ -1009,10 +1009,17 @@ fn a_visit_after_a_scripts_rewrite_skips_nothing() {
     let list = format!(
         "items: {TWO}\nbatch: {{ size: 2, parallel: 1, retries: 0 }}\nitem_outputs: [blocking, id]\ncheck: {{ output: {{ field: blocking, equals: \"0\" }} }}\nskip: {SKIP}"
     );
-    let yaml = playbook(&list, rewrite, "rewrite").replace(
-        "    type: agent_task\n    prompt: \"Handle one item of the list.\"\n",
-        "    type: script\n    script: scripts/item.sh\n    runner: sh\n",
-    );
+    // The rewrite fails once it changed the copy, and the visit goes on
+    // whatever its status (a pair of status edges carries a failure).
+    let yaml = playbook(&list, rewrite, "rewrite")
+        .replace(
+            "    type: agent_task\n    prompt: \"Handle one item of the list.\"\n",
+            "    type: script\n    script: scripts/item.sh\n    runner: sh\n",
+        )
+        .replace(
+            "  - { from: rewrite, to: work }\n",
+            "  - { from: rewrite, to: work, condition: { type: node_status, node: rewrite, equals: success } }\n  - { from: rewrite, to: work, condition: { type: node_status, node: rewrite, equals: failure } }\n",
+        );
     key();
     let item = worker(root);
     let marker = root.join("rewrite-on");

@@ -344,6 +344,7 @@ pub(crate) fn apply_patch(
         continue_from: continue_from.clone(),
     })?;
     *playbook = loaded.playbook;
+    log.set_failure_hold(crate::parallel::may_hold_nodes(playbook));
     *current = continue_from.clone();
 
     Ok(PatchResult::Applied(Box::new(AppliedPatch {
@@ -863,6 +864,24 @@ mod tests {
         assert!(
             events[0].starts_with("patch_rejected deadline_changed"),
             "{events:?}"
+        );
+    }
+
+    /// A run whose guard named `failure_held` (the event log wrote it after a
+    /// held failure) keeps the name through a patch, whose definition never
+    /// names it.
+    #[test]
+    fn a_patch_keeps_failure_held() {
+        let edited = GATED.replace("name: g\n", "name: g2\n");
+        assert_eq!(
+            patch_gate(GATED, &edited, Some(&["failure_held"])),
+            [
+                r#"run_guard["failure_held"]"#,
+                "patch_applied",
+                "run_migrated",
+                "node_finished",
+                r#"run_guard["failure_held"]"#,
+            ]
         );
     }
 

@@ -294,3 +294,257 @@ fn a_child_of_a_keyed_playbook_is_not_guarded_for_concurrency() {
         );
     }
 }
+
+// --- The run guard `failure_held` (the failure gate rule) ---
+
+const FAILURE_HELD: &str = "failure_held";
+
+/// A gate script that fails, with one unconditional edge to a writer;
+/// `{extra}` adds nodes, `{edges}` edges, `{head}` top-level keys.
+fn held_gate(id: &str, head: &str, extra: &str, edges: &str) -> String {
+    format!(
+        "schema: 2\nid: {id}\nname: {id}\nversion: 1.0.0\n{head}nodes:\n  - {{ id: start, type: start }}\n  - {{ id: check, type: script, script: scripts/fail.sh, runner: sh }}\n  - {{ id: write, type: script, script: scripts/ok.sh, runner: sh }}\n{extra}  - {{ id: done, type: finish, outcome: success }}\nedges:\n  - {{ from: start, to: check }}\n  - {{ from: check, to: write }}\n  - {{ from: write, to: done }}\n{edges}"
+    )
+}
+
+const SCRIPTS: [(&str, &str); 2] = [
+    ("fail.sh", "echo 'gate refused'\nexit 1\n"),
+    ("ok.sh", "echo ok\n"),
+];
+
+/// Runs `id` in a fresh project seeded with `yaml` and the scripts; returns
+/// the project and its journal.
+fn run_held(id: &str, yaml: &str, opts: RunOptions) -> (tempfile::TempDir, Vec<Event>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    seed(root, id, yaml, &SCRIPTS);
+    let res = run(root, id, None, opts).unwrap();
+    let events = read_all(&root.join(".apb/runs").join(&res.run_id)).unwrap();
+    (tmp, events)
+}
+
+/// The event right after the failed finish of `node`, skipping a deferral
+/// guard.
+fn after_failed_finish<'a>(events: &'a [Event], node: &str) -> &'a EventPayload {
+    let at = events
+        .iter()
+        .position(|e| {
+            matches!(&e.payload,
+            EventPayload::NodeFinished { node: n, status, .. }
+                if n == node && matches!(status.as_str(), "failed" | "timed_out"))
+        })
+        .unwrap_or_else(|| panic!("no failed finish of {node}: {events:?}"));
+    &events[at + 1..]
+        .iter()
+        .find(|e| !matches!(e.payload, EventPayload::DeferredRetryGuard { .. }))
+        .expect("an event after the finish")
+        .payload
+}
+
+fn guard_names(p: &EventPayload) -> Option<Vec<String>> {
+    match p {
+        EventPayload::RunGuard { requires } => Some(requires.clone()),
+        _ => None,
+    }
+}
+
+fn names_failure_held(p: &EventPayload) -> bool {
+    matches!(p, EventPayload::RunGuard { requires } if requires.iter().any(|n| n == FAILURE_HELD))
+}
+
+#[test]
+fn a_held_failure_writes_the_guard_with_its_finish() {
+    let (_tmp, events) = run_held("hg", &held_gate("hg", "", "", ""), RunOptions::default());
+    assert_eq!(
+        guard_names(after_failed_finish(&events, "check")),
+        names(&[FAILURE_HELD])
+    );
+}
+
+#[test]
+fn a_failed_batch_member_writes_the_guard_after_its_finish() {
+    let yaml = "schema: 2\nid: hb\nname: hb\nversion: 1.0.0\nnodes:\n  - { id: start, type: start }\n  - { id: a, type: script, script: scripts/fail.sh, runner: sh }\n  - { id: b, type: script, script: scripts/ok.sh, runner: sh }\n  - { id: a2, type: script, script: scripts/ok.sh, runner: sh }\n  - { id: done, type: finish, outcome: success }\nedges:\n  - { from: start, to: a }\n  - { from: start, to: b }\n  - { from: a, to: a2 }\n  - { from: a2, to: done }\n  - { from: b, to: done }\n";
+    let (_tmp, events) = run_held("hb", yaml, RunOptions::default());
+    assert!(
+        names_failure_held(after_failed_finish(&events, "a")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_failure_routed_by_a_fallback_is_still_guarded() {
+    let yaml = held_gate(
+        "hf",
+        "",
+        "  - { id: report, type: script, script: scripts/ok.sh, runner: sh }\n  - { id: lost, type: finish, outcome: failure }\n",
+        "  - { from: check, to: report, fallback: true }\n  - { from: report, to: lost }\n",
+    );
+    let (_tmp, events) = run_held("hf", &yaml, RunOptions::default());
+    assert!(names_failure_held(after_failed_finish(&events, "check")));
+    assert!(events.iter().any(|e| matches!(&e.payload,
+        EventPayload::NodeFinished { node, .. } if node == "report")));
+}
+
+#[test]
+fn the_guard_keeps_the_names_the_run_already_carries() {
+    let yaml = held_gate("hd", "deadline: 45m\n", "", "");
+    let (_tmp, events) = run_held("hd", &yaml, RunOptions::default());
+    assert_eq!(
+        guard_names(after_failed_finish(&events, "check")),
+        names(&["deadline", FAILURE_HELD])
+    );
+}
+
+#[test]
+fn a_node_without_an_unconditional_edge_writes_no_guard() {
+    let yaml = held_gate("hn", "", "", "").replace(
+        "  - { from: check, to: write }\n",
+        "  - { from: check, to: write, condition: { type: node_status, node: check, equals: success } }\n",
+    );
+    let (_tmp, events) = run_held("hn", &yaml, RunOptions::default());
+    assert!(
+        !events.iter().any(|e| names_failure_held(&e.payload)),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_session_supervised_run_writes_the_guard_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    seed(&root, "hs", &held_gate("hs", "", "", ""), &SCRIPTS);
+    let opts = RunOptions {
+        mode: apb_engine::run_config::RunMode::Supervised,
+        ..RunOptions::default()
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let driver = root.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(run(&driver, "hs", None, opts));
+    });
+    // The failed gate parks the run on its wake; the guard already follows
+    // its finish. Then the test ends the run.
+    let started = std::time::Instant::now();
+    let run_dir = loop {
+        let found = fs::read_dir(root.join(".apb/runs")).ok().and_then(|d| {
+            d.filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| p.join("events.jsonl").exists())
+        });
+        if let Some(dir) = found
+            && read_all(&dir)
+                .unwrap_or_default()
+                .iter()
+                .any(|e| matches!(e.payload, EventPayload::WakeRaised { .. }))
+        {
+            break dir;
+        }
+        assert!(started.elapsed().as_secs() < 30, "no wake");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let events = read_all(&run_dir).unwrap();
+    assert!(names_failure_held(after_failed_finish(&events, "check")));
+    apb_engine::control::post_control(
+        &run_dir,
+        apb_engine::control::Control::Abort {
+            reason: "test".into(),
+            by: None,
+            graceful: false,
+        },
+    )
+    .unwrap();
+    rx.recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn an_unattended_stop_of_a_held_node_writes_the_guard() {
+    // An interactive step whose question has no unattended answer: the stop
+    // closes its open visit failed (`close_open`).
+    let yaml = "schema: 2\nid: hu\nname: hu\nversion: 1.0.0\ndefaults: { profile: main }\nnodes:\n  - { id: start, type: start }\n  - { id: ask, type: agent_task, prompt: QUESTION_OUT, interactive: true }\n  - { id: write, type: agent_task, prompt: write }\n  - { id: done, type: finish, outcome: success }\nedges:\n  - { from: start, to: ask }\n  - { from: ask, to: write }\n  - { from: write, to: done }\n";
+    let _lock = common::env_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    seed(root, "hu", yaml, &[]);
+    let _env = [
+        EnvVar::set("APB_AGENT_CMD", agent(root, "0")),
+        EnvVar::set("APB_CONFIG_DIR", cfg.path()),
+    ];
+    let opts = RunOptions {
+        unattended: true,
+        ..RunOptions::default()
+    };
+    let res = run(root, "hu", None, opts).unwrap();
+    let events = read_all(&root.join(".apb/runs").join(&res.run_id)).unwrap();
+    assert!(
+        names_failure_held(after_failed_finish(&events, "ask")),
+        "{events:?}"
+    );
+}
+
+/// The failed run of [`held_gate`] cut right after `cut` (inclusive).
+fn cut_held_run(cut_after: impl Fn(&[Event], usize) -> bool) -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    seed(root, "hc", &held_gate("hc", "", "", ""), &SCRIPTS);
+    let res = run(root, "hc", None, RunOptions::default()).unwrap();
+    let dir = root.join(".apb/runs").join(&res.run_id);
+    let events = read_all(&dir).unwrap();
+    let raw = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    let keep = (0..events.len())
+        .find(|i| cut_after(&events, *i))
+        .expect("a cut point");
+    let body: String = raw
+        .lines()
+        .take(keep + 1)
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(dir.join("events.jsonl"), body).unwrap();
+    (tmp, dir)
+}
+
+fn is_failed_check(e: &Event) -> bool {
+    matches!(&e.payload, EventPayload::NodeFinished { node, status, .. }
+        if node == "check" && status == "failed")
+}
+
+#[test]
+fn a_cut_right_after_the_failed_finish_still_holds_the_failure() {
+    let (tmp, dir) = cut_held_run(|ev, i| is_failed_check(&ev[i]));
+    let events = read_all(&dir).unwrap();
+    assert!(!events.iter().any(|e| names_failure_held(&e.payload)));
+    let run_id = dir.file_name().unwrap().to_string_lossy().into_owned();
+    // This build holds the failure by its routing rule, guard line or not:
+    // a plain resume finds no successor and runs nothing after the gate.
+    let resumed = apb_engine::scheduler::resume(tmp.path(), &run_id, None);
+    assert!(resumed.is_err(), "{resumed:?}");
+    let after = read_all(&dir).unwrap();
+    assert!(
+        !after.iter().any(|e| matches!(&e.payload,
+            EventPayload::NodeStarted { node, .. } if node == "write")),
+        "{after:?}"
+    );
+}
+
+#[test]
+fn a_cut_after_the_guard_line_names_failure_held() {
+    let (_tmp, dir) = cut_held_run(|ev, i| {
+        i > 0 && is_failed_check(&ev[i - 1]) && names_failure_held(&ev[i].payload)
+    });
+    let events = read_all(&dir).unwrap();
+    let latest = events.iter().rev().find_map(|e| match &e.payload {
+        EventPayload::RunGuard { requires } => Some(requires.clone()),
+        _ => None,
+    });
+    assert_eq!(latest, names(&[FAILURE_HELD]));
+    // The reader an older apb uses refuses a guard naming a feature it does
+    // not know: the same journal with the name replaced by one this binary
+    // does not know either.
+    let raw = fs::read_to_string(dir.join("events.jsonl"))
+        .unwrap()
+        .replace(FAILURE_HELD, "failure_held_v2");
+    fs::write(dir.join("events.jsonl"), raw).unwrap();
+    refuses_as_newer(read_all(&dir).unwrap_err());
+}

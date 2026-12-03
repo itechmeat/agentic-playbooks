@@ -17,7 +17,6 @@ use base64::Engine as _;
 use ciborium::Value;
 use ed25519_dalek::Signer as _;
 use http_body_util::BodyExt;
-use p256::ecdsa::signature::Signer as _;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;

@@ -962,7 +962,8 @@ pub(crate) fn run_cmd(root: &Path, args: RunArgs) -> ExitCode {
     };
     if supervise && wref.origin == Origin::Global {
         eprintln!(
-            "run refused ({SUPERVISE_GLOBAL}): a supervised run of a global playbook is not supported; start it without --supervise"
+            "run refused ({SUPERVISE_GLOBAL}): a supervised run of a global playbook is not supported; {}",
+            apb_engine::run_origin::SUPERVISE_GLOBAL_OTHER_WAY
         );
         return ExitCode::from(2);
     }
@@ -3093,8 +3094,19 @@ pub(crate) fn wait_cmd(
     crate::util::with_run_redaction(redaction.run_dir(&run_dir), || {
         let exit = wait_report(root, run_id, &res, &actions);
         print_next_actions(&actions, &root.join(".apb/runs"));
+        if res.reason == apb_engine::run_wait::WaitReason::Finished {
+            print_repair_duty(res.status);
+        }
         exit
     })
+}
+
+/// The driver's duty to repair a run that ended failed, after its next
+/// actions; nothing for any other end.
+fn print_repair_duty(status: apb_engine::state::RunStatus) {
+    if status == apb_engine::state::RunStatus::Failed {
+        say!("  {}", apb_engine::host_task::DRIVER_REPAIR_CONTRACT);
+    }
 }
 
 /// `apb wait --follow-auto`: waits through what the run and its live
@@ -3128,6 +3140,9 @@ fn follow_auto_cmd(root: &Path, run_id: &str, timeout: Duration) -> ExitCode {
             WaitExit::Error => {}
         }
         print_next_actions(&actions, &root.join(".apb/runs"));
+        if res.exit == WaitExit::Failed {
+            print_repair_duty(actions.status);
+        }
         ExitCode::from(res.exit.code())
     })
 }

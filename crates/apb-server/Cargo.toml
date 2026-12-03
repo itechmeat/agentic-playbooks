@@ -27,7 +27,7 @@ hyper-util = { version = "0.1.20", features = [
     "service",
     "tokio",
 ] }
-notify = "8.2"
+notify = "9.0"
 uuid = { version = "1.23.4", features = ["v4"] }
 rust-embed = "8.12"
 mime_guess = "2.0.5"
@@ -41,7 +41,7 @@ apb-mcp.workspace = true
 p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdsa", "std"] }
 ecdsa = { version = "0.17", default-features = false, features = ["der", "std"] }
 elliptic-curve = { version = "0.14", default-features = false, features = ["sec1", "std"] }
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc"] }
 # The machine name in the passkey enrollment and removal notices.
 hostname = "0.4"
 ciborium = "0.2"

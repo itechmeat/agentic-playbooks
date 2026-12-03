@@ -190,6 +190,18 @@ fn list(root: &Path, run_id: Option<&str>, full: bool, json: bool) -> ExitCode {
         for s in &t.skills {
             println!("  skill: {}", one_line(s));
         }
+        // Earlier failures the playbook routed on to this task, node and
+        // status only, with the note once.
+        for f in &t.failed_before {
+            println!(
+                "  failed before: node {} ({})",
+                one_line(&f.node),
+                one_line(&f.status)
+            );
+        }
+        if let Some(note) = &t.failure_note {
+            println!("  note: {}", one_line(note));
+        }
         if full {
             if let Some(role) = &t.role_prompt {
                 println!("  role prompt:\n{}\n", for_terminal(role));

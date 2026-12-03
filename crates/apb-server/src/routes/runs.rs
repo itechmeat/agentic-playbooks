@@ -31,6 +31,12 @@ pub struct RunDetail {
     pub run_status: apb_engine::state::RunStatus,
     /// Why a failed run ended (`node \`x\`: reason`); null unless failed.
     pub failure_reason: Option<String>,
+    /// What the driver repairs a failed run from (failure-gate D6): the
+    /// failed node, its status and output tail, the playbook and whether it
+    /// can be patched; absent for any other end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub repair: Option<apb_engine::run_view::RepairView>,
     /// Whether a process really drives the run; null when nothing claims to.
     pub driver_alive: Option<bool>,
     /// Per-node reported status (`lost` and `interrupted` included).
@@ -529,6 +535,7 @@ pub(crate) async fn get_run_handler(
 
     let children = view.children(&run_dir);
     let failure_reason = view.failure_reason();
+    let repair = view.repair(&run_dir, &redaction.run_dir(&run_dir));
     let usage = view.usage();
     let decisions = view.decisions();
     let commits = view.commits();
@@ -604,6 +611,7 @@ pub(crate) async fn get_run_handler(
         version,
         run_status,
         failure_reason,
+        repair,
         driver_alive,
         nodes,
         worktree,

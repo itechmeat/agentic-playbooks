@@ -2798,6 +2798,11 @@ pub struct EventLog {
     /// Whether the run's definition is guarded, kept in step with the file
     /// so every checkpoint appended while it is carries its `run_guard`.
     run_guard: RunGuardTracker,
+    /// The nodes of the executed definition that may hold an edge for a
+    /// failure (`parallel::may_hold_nodes`): a failed finish of one of them
+    /// is followed, in the same write, by a `run_guard` naming
+    /// `failure_held`, so an older apb never carries the held failure.
+    failure_hold: std::collections::BTreeSet<String>,
     /// Test seam: the next append leaves this many bytes at the end of its
     /// buffer unwritten and fails, as a writer that dies mid-write would.
     #[cfg(test)]
@@ -2901,6 +2906,7 @@ impl EventLog {
             last_append: AppendMark::NotWritten,
             deferrals,
             run_guard,
+            failure_hold: Default::default(),
             #[cfg(test)]
             fault_write_short: None,
         };
@@ -3202,9 +3208,12 @@ impl EventLog {
         }
         // While the definition is guarded, a checkpoint is never the
         // journal's last event either: the run guard follows it (after any
-        // deferral guard) in the same write.
+        // deferral guard) in the same write. A failed finish of a node that
+        // may hold an edge adds `failure_held` to it, guarded before or not.
         if lines[0].payload.is_checkpoint()
-            && let Some(requires) = self.run_guard.requires_after_checkpoint()
+            && let Some(requires) = self
+                .run_guard
+                .requires_after_checkpoint(self.failure_held_by(&lines[0].payload))
         {
             lines.push(Event {
                 seq: self.next_seq + lines.len() as u64,
@@ -3265,6 +3274,30 @@ fn syncs_before_release(durable: bool, payload: &EventPayload) -> bool {
 }
 
 impl EventLog {
+    /// Sets the nodes that may hold an edge for a failure, from the
+    /// definition the drive executes (`parallel::may_hold_nodes`): at the
+    /// top of a drive and when a patch replaces the definition.
+    pub(crate) fn set_failure_hold(&mut self, nodes: std::collections::BTreeSet<String>) {
+        self.failure_hold = nodes;
+    }
+
+    /// `failure_held` when `payload` is a failed or timed-out finish of a
+    /// node that may hold an edge.
+    fn failure_held_by(
+        &self,
+        payload: &EventPayload,
+    ) -> Option<apb_core::validate::GuardedFeature> {
+        match payload {
+            EventPayload::NodeFinished { node, status, .. }
+                if matches!(status.as_str(), "failed" | "timed_out")
+                    && self.failure_hold.contains(node) =>
+            {
+                Some(apb_core::validate::GuardedFeature::FailureHeld)
+            }
+            _ => None,
+        }
+    }
+
     /// Test seam: the next append leaves `short` bytes at the end of its
     /// buffer unwritten and fails, as a writer that dies mid-write would.
     #[cfg(test)]
@@ -5941,6 +5974,117 @@ mod deferral_tests {
         match serde_json::from_str::<Event>(line).unwrap().payload {
             EventPayload::EvidenceObserved { observations } => assert!(observations.is_empty()),
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// The run guard naming `failure_held` the log writes after a failed
+    /// finish of a node that may hold an edge (the failure gate rule).
+    mod failure_held_guard {
+        use super::*;
+
+        fn finished(node: &str, status: &str) -> EventPayload {
+            EventPayload::node_finished(node, status, 1, String::new())
+        }
+
+        fn added_by(dir: &Path, before: u64) -> Vec<serde_json::Value> {
+            let bytes = std::fs::read(dir.join("events.jsonl")).unwrap();
+            std::str::from_utf8(&bytes[before as usize..])
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        }
+
+        fn len(dir: &Path) -> u64 {
+            std::fs::metadata(dir.join("events.jsonl")).unwrap().len()
+        }
+
+        fn held_log(dir: &Path) -> EventLog {
+            let mut log = EventLog::create(dir).unwrap();
+            log.set_failure_hold(["check".to_string()].into());
+            log
+        }
+
+        #[test]
+        fn a_failed_finish_of_a_held_node_is_followed_by_the_guard_in_one_write() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut log = held_log(dir.path());
+            for status in ["failed", "timed_out"] {
+                let before = len(dir.path());
+                let ev = log.append(finished("check", status)).unwrap();
+                assert!(matches!(ev.payload, EventPayload::NodeFinished { .. }));
+                let lines = added_by(dir.path(), before);
+                assert_eq!(lines.len(), 2, "{lines:?}");
+                assert_eq!(lines[0]["type"], "node_finished");
+                assert_eq!(lines[1]["type"], "run_guard");
+                assert_eq!(lines[1]["requires"], serde_json::json!(["failure_held"]));
+            }
+            let events = read_all(dir.path()).unwrap();
+            assert_eq!(
+                latest_run_guard(&events),
+                Some(&["failure_held".to_string()][..])
+            );
+        }
+
+        #[test]
+        fn a_failed_finish_with_an_open_deferral_writes_both_guards_in_order() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut log = held_log(dir.path());
+            log.append(EventPayload::RetryDeferred {
+                node: "flaky".into(),
+                after_attempt: 1,
+                retry: 1,
+                step: 0,
+                binding: "b".repeat(64),
+                delay_ms: 60_000,
+                failure_kind: Some("agent".into()),
+            })
+            .unwrap();
+            let before = len(dir.path());
+            log.append(finished("check", "failed")).unwrap();
+            let kinds: Vec<String> = added_by(dir.path(), before)
+                .iter()
+                .map(|v| v["type"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(
+                kinds,
+                ["node_finished", "deferred_retry_guard", "run_guard"]
+            );
+        }
+
+        #[test]
+        fn a_second_failed_finish_writes_no_second_guard() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut log = held_log(dir.path());
+            log.append(EventPayload::RunGuard {
+                requires: vec!["deadline".into()],
+            })
+            .unwrap();
+            log.append(finished("check", "failed")).unwrap();
+            let before = len(dir.path());
+            log.append(finished("check", "failed")).unwrap();
+            let lines = added_by(dir.path(), before);
+            // The run is guarded now, so the checkpoint carries the one guard
+            // every guarded checkpoint carries, naming each feature once.
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert_eq!(
+                lines[1]["requires"],
+                serde_json::json!(["deadline", "failure_held"])
+            );
+        }
+
+        #[test]
+        fn a_succeeded_finish_writes_no_guard() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut log = held_log(dir.path());
+            let before = len(dir.path());
+            log.append(finished("check", "succeeded")).unwrap();
+            log.append(finished("other", "failed")).unwrap();
+            let kinds: Vec<String> = added_by(dir.path(), before)
+                .iter()
+                .map(|v| v["type"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(kinds, ["node_finished", "node_finished"]);
         }
     }
 

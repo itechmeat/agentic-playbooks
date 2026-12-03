@@ -2755,6 +2755,8 @@ mod quality;
 mod readiness;
 // A run's secret values on the run surfaces, in every spelling apb writes.
 mod redaction;
+// The repair of a failed run on the run tools, and the duty text.
+mod repair;
 // The scenario capture preview on the run tools.
 mod scenario;
 

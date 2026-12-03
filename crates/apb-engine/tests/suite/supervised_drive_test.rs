@@ -1176,17 +1176,16 @@ fn autonomous_mode_unchanged_errors_without_fallback_edge() {
     assert_eq!(res.outcome, RunStatus::Failed);
     let run_dir = find_run_dir(dir.path(), "autoflow-");
     let events = read_all(&run_dir).unwrap();
-    let reason = events.iter().find_map(|e| match &e.payload {
-        EventPayload::RunError { reason, .. } => Some(reason.clone()),
+    let error = events.iter().find_map(|e| match &e.payload {
+        EventPayload::RunError { node, reason } => Some((node.clone(), reason.clone())),
         _ => None,
     });
-    let reason = reason.unwrap_or_else(|| {
+    let (node, reason) = error.unwrap_or_else(|| {
         panic!("expected a RunError event explaining the failure, got {events:?}")
     });
-    assert!(
-        reason.contains("no outgoing edge"),
-        "unexpected reason: {reason}"
-    );
+    // The run stops at the failed node, with its own output as the reason.
+    assert_eq!(node.as_deref(), Some("work"));
+    assert_eq!(reason, "agent exited with Some(1): boom");
     // The RunError comes before the terminal run_finished(failed), not after.
     let run_error_seq = events
         .iter()

@@ -126,6 +126,9 @@ fn outcome(run: &Observation, a: &NextAction) -> Option<UnattendedOutcome> {
         .then_some(UnattendedOutcome::Proceeds {
             auto: AutoOutcome::ResumeAttempt,
         }),
-        ActionCode::ResolveIntent | ActionCode::ReadReport => None,
+        ActionCode::ResolveIntent
+        | ActionCode::ReadReport
+        | ActionCode::PatchPlaybook
+        | ActionCode::RerunFromRun => None,
     }
 }

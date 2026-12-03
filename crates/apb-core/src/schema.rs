@@ -1130,13 +1130,18 @@ fn is_false(b: &bool) -> bool {
 /// pile of `node_status: failure` edges into a negative finish node and keep
 /// only the branches that actually handle something.
 ///
-/// An unconditional edge out of a failed node moves the run on but does not
-/// handle the failure: a run that reaches a success finish carrying such a
-/// failure ends failed (`apb_engine::parallel::unhandled_failure`).
+/// An unconditional edge out of a failed node does not carry the failure
+/// unless its target weighs it (an explicit join, or a target whose own edges
+/// route on the failed node, `crate::graphutil::weighs_failure`); the
+/// routing falls through to the conditional and `fallback` edges, then to
+/// this policy. A failure an older apb carried along an unconditional edge
+/// into a success finish still ends the run failed
+/// (`apb_engine::parallel::unhandled_failure`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum FailurePolicy {
-    /// Today's behavior: an unhandled failure is an engine error, because the
-    /// graph claimed the node had somewhere to go and it did not.
+    /// The default: an unhandled failure ends the run as failed at the node,
+    /// with the node's own last output as the reason, also when other
+    /// branches are queued (it stops like `stop`).
     #[default]
     Route,
     /// An unhandled failure ends the run as failed, with the node's own last
@@ -1146,8 +1151,8 @@ pub enum FailurePolicy {
     /// failure` edge into it would have. This is what keeps a negative finish
     /// node that composes a written failure answer working while its incoming
     /// edges are deleted. The policy never applies to the target itself: a
-    /// failure of the handler has nowhere further to go and stays an engine
-    /// error rather than routing to itself forever.
+    /// failure of the handler has nowhere further to go and ends the run at
+    /// the handler rather than routing to itself forever.
     Node(String),
 }
 
@@ -2652,6 +2657,19 @@ impl FieldCompare<'_> {
 }
 
 impl EdgeCondition {
+    /// Whether the condition reads the result of `node` (its status or its
+    /// output). A `review_status` or a `judge` condition reads its own
+    /// source's decision or output, never a named node, so it reads none.
+    pub fn reads(&self, node: &str) -> bool {
+        match self {
+            EdgeCondition::NodeStatus { node: n, .. }
+            | EdgeCondition::OutputMatch { node: n, .. }
+            | EdgeCondition::OutputField { node: n, .. }
+            | EdgeCondition::NoNewItems { node: n, .. } => n == node,
+            EdgeCondition::ReviewStatus { .. } | EdgeCondition::Judge { .. } => false,
+        }
+    }
+
     /// How many of `equals`, `lt`, `lte`, `gt`, `gte` an `output_field`
     /// condition carries; 0 for any other variant.
     pub fn comparator_count(&self) -> usize {
@@ -4240,5 +4258,49 @@ nodes:
 edges: []
 "#;
         assert!(Playbook::from_yaml(yaml).is_err());
+    }
+
+    #[test]
+    fn edge_condition_reads_names_its_node() {
+        let field = |node: &str| EdgeCondition::OutputField {
+            node: node.into(),
+            field: "verdict".into(),
+            equals: Some("ok".into()),
+            lt: None,
+            lte: None,
+            gt: None,
+            gte: None,
+        };
+        let reading = [
+            EdgeCondition::NodeStatus {
+                node: "check".into(),
+                equals: StatusEq::Failure,
+            },
+            EdgeCondition::OutputMatch {
+                node: "check".into(),
+                pattern: "FAIL".into(),
+            },
+            field("check"),
+            EdgeCondition::NoNewItems {
+                node: "check".into(),
+                field: "items".into(),
+                key: None,
+                rounds: 1,
+            },
+        ];
+        for c in &reading {
+            assert!(c.reads("check"), "{c:?}");
+            assert!(!c.reads("other"), "{c:?}");
+        }
+        let review = EdgeCondition::ReviewStatus {
+            equals: "approve".into(),
+        };
+        let judge: EdgeCondition = yaml_serde::from_str(
+            "{ type: judge, question: \"done?\", min_p: 0.5, on_unavailable: false }",
+        )
+        .unwrap();
+        for c in [&review, &judge] {
+            assert!(!c.reads("check"), "{c:?}");
+        }
     }
 }

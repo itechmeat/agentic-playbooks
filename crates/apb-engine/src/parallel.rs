@@ -140,19 +140,6 @@ fn edge_available(edge: &Edge, state: &RunState) -> bool {
     }
 }
 
-/// Whether `cond` reads the result of `node` (its status or its output).
-fn condition_reads(cond: &EdgeCondition, node: &str) -> bool {
-    match cond {
-        EdgeCondition::NodeStatus { node: n, .. }
-        | EdgeCondition::OutputMatch { node: n, .. }
-        | EdgeCondition::OutputField { node: n, .. }
-        | EdgeCondition::NoNewItems { node: n, .. } => n == node,
-        // A judge edge reads its own source, which the caller already
-        // treats as a conditional edge out of that node.
-        EdgeCondition::ReviewStatus { .. } | EdgeCondition::Judge { .. } => false,
-    }
-}
-
 /// The first node whose failure no route handled (issue #106), in journal
 /// order, or `None`.
 ///
@@ -173,6 +160,12 @@ fn condition_reads(cond: &EdgeCondition, node: &str) -> bool {
 /// looked at again is unhandled, and a run must not report success over it.
 /// A failed node the run never left (a stop, a dead end) is not this
 /// function's business.
+///
+/// Since the failure gate rule ([`evaluate_route`]) an unconditional edge
+/// carries a failure only into a target that weighs it, so this verdict
+/// serves two cases: a journal an older apb wrote, which carried a failure
+/// along any unconditional edge, and a carried failure a weighing target did
+/// not route on after all.
 pub fn unhandled_failure(playbook: &Playbook, events: &[crate::event::Event]) -> Option<String> {
     use crate::event::EventPayload;
     let mut last_failure: std::collections::BTreeMap<&str, usize> = Default::default();
@@ -224,11 +217,10 @@ pub fn unhandled_failure(playbook: &Playbook, events: &[crate::event::Event]) ->
                         return false;
                     }
                 }
-                if edges.iter().any(|x| {
-                    x.condition
-                        .as_ref()
-                        .is_some_and(|c| condition_reads(c, node))
-                }) {
+                if edges
+                    .iter()
+                    .any(|x| x.condition.as_ref().is_some_and(|c| c.reads(node)))
+                {
                     return false;
                 }
             }
@@ -246,7 +238,9 @@ pub fn unhandled_failure(playbook: &Playbook, events: &[crate::event::Event]) ->
 /// A node whose routing a fork's branch-failure policy decided against
 /// (`state.route_suppressed`, issue #195) selects nothing, and a join that
 /// refused under `require: all_succeeded` (`state.refused_joins`) selects only
-/// a failure route, never an unconditional edge.
+/// a failure route, never an unconditional edge. A node whose latest
+/// execution failed selects no unconditional edge into a target that does not
+/// weigh the failure ([`evaluate_route`]).
 pub fn selected_edges<'a>(playbook: &'a Playbook, from: &str, state: &RunState) -> Vec<&'a Edge> {
     select_edges(playbook, from, state, |e| edge_available(e, state))
 }
@@ -331,6 +325,10 @@ pub enum CheckResult {
     /// A judge edge whose answer was recorded but not applied (shadow), and
     /// whose `on_unavailable` does not take it.
     Shadowed,
+    /// An unconditional edge out of a node whose latest execution failed or
+    /// timed out, into a target that does not weigh the failure: an
+    /// unconditional edge does not carry a failure.
+    FailureHeld,
 }
 
 /// One outgoing edge of a routing decision.
@@ -373,6 +371,17 @@ fn judge_miss(state: &RunState, from: &str) -> CheckResult {
 /// refused under `require: all_succeeded` (`state.refused_joins`) selects only
 /// a conditional or fallback route, never an unconditional edge.
 ///
+/// An unconditional edge does not carry a failure: when `from`'s latest
+/// execution ended `failed` or `timed_out`, an unconditional edge whose
+/// target does not weigh the failure
+/// ([`apb_core::graphutil::weighs_failure`]: an explicit join, or a target
+/// whose own edges route on `from`) is held ([`CheckResult::FailureHeld`])
+/// and the selection falls through to the conditional and fallback edges.
+/// A decision an older apb made stays its decision: when the journal holds a
+/// hop of `from`'s latest execution along an edge the rule would hold (not a
+/// policy route), an older binary routed that execution and nothing is held,
+/// so the re-derivation reproduces it.
+///
 /// `available` decides whether a bounded edge may still be taken (the live
 /// decision and the re-derivation of a finished execution differ only there).
 /// The checks are what the decision saw, edge by edge; they never change what
@@ -406,10 +415,14 @@ pub fn evaluate_route(
         };
     }
     let refused = state.refused_joins.contains(from);
+    let holds = failure_holds(playbook, from, state, &out);
     let mut unconditional: Vec<usize> = Vec::new();
     for (rank, (index, e)) in out.iter().enumerate() {
         if e.condition.is_none() && !e.fallback {
             match available(e) {
+                // A refused join never takes an unconditional edge: the
+                // refusal, not the failure, is why it is not taken.
+                true if holds(e) && !refused => checks[rank].result = CheckResult::FailureHeld,
                 true => unconditional.push(*index),
                 false => checks[rank].result = CheckResult::Exhausted,
             }
@@ -472,6 +485,55 @@ pub fn evaluate_route(
     }
 }
 
+/// Whether the unconditional edge `e` out of `from` would be held for a
+/// failure: `from`'s latest execution failed or timed out and `e`'s target
+/// does not weigh the failure. The static half of the failure gate rule, the
+/// one [`may_hold_nodes`] reads.
+fn holds_failure(playbook: &Playbook, from: &str, e: &Edge) -> bool {
+    e.condition.is_none()
+        && !e.fallback
+        && !apb_core::graphutil::weighs_failure(playbook, &e.to, from)
+}
+
+/// The predicate [`evaluate_route`] holds an unconditional edge with: always
+/// false unless `from`'s latest execution failed or timed out, and false for
+/// an execution an older apb routed (a hop of its latest run along an edge
+/// the rule would hold, not a policy route).
+fn failure_holds<'a>(
+    playbook: &'a Playbook,
+    from: &'a str,
+    state: &RunState,
+    out: &[(usize, &Edge)],
+) -> impl Fn(&Edge) -> bool + 'a {
+    let failed = matches!(
+        status_of(state, from),
+        NodeStatus::Failed | NodeStatus::TimedOut
+    );
+    let older_decision = failed
+        && out.iter().any(|(_, e)| {
+            holds_failure(playbook, from, e)
+                && state.routes(from, &e.to)
+                && state.hop_of_latest_run(from, &e.to)
+                && !state.policy_hop(from, &e.to)
+        });
+    let hold = failed && !older_decision;
+    move |e: &Edge| hold && holds_failure(playbook, from, e)
+}
+
+/// The nodes of `playbook` that may hold an edge for a failure: those with an
+/// unconditional outgoing edge (not `fallback`) whose target does not weigh
+/// their failure. The static half of [`evaluate_route`]'s failure gate rule;
+/// the event log writes the run guard `failure_held` after a failed finish
+/// of one of them.
+pub(crate) fn may_hold_nodes(playbook: &Playbook) -> BTreeSet<String> {
+    playbook
+        .edges
+        .iter()
+        .filter(|e| holds_failure(playbook, &e.from, e))
+        .map(|e| e.from.clone())
+        .collect()
+}
+
 /// [`evaluate_route`] with the live decision's availability: the decision
 /// [`selected_edges`] makes, with its checks.
 pub fn evaluate_live_route(playbook: &Playbook, from: &str, state: &RunState) -> RouteEvaluation {
@@ -484,7 +546,9 @@ pub fn evaluate_live_route(playbook: &Playbook, from: &str, state: &RunState) ->
 /// fallback edge (a single target is returned). An empty vector is a dead
 /// end (no outgoing edges, or nothing matched and there is no fallback); the
 /// caller decides what to do about that. A bounded loop edge whose traversal
-/// count has reached its `max_traversals` cap is treated as non-matching.
+/// count has reached its `max_traversals` cap is treated as non-matching, and
+/// an unconditional edge out of a failed node into a target that does not
+/// weigh the failure is held ([`evaluate_route`]).
 pub fn successors(playbook: &Playbook, from: &str, state: &RunState) -> Vec<String> {
     selected_edges(playbook, from, state)
         .iter()
@@ -1540,7 +1604,10 @@ mod route_eval_tests {
     use apb_core::schema::Playbook;
 
     /// The routing rule as 1.0.0-beta.1 wrote it, kept verbatim as the
-    /// reference.
+    /// reference, with the failure gate rule of 1.1 added: an unconditional
+    /// edge out of a failed node into a target that does not weigh the
+    /// failure is not taken, unless the latest execution's journal holds a
+    /// hop (not a policy route) along such an edge.
     fn reference<'a>(
         playbook: &'a Playbook,
         from: &str,
@@ -1552,10 +1619,28 @@ mod route_eval_tests {
         }
         let out: Vec<&Edge> = playbook.edges.iter().filter(|e| e.from == from).collect();
         let refused = state.refused_joins.contains(from);
+        let failed = matches!(
+            state.current_status(from),
+            NodeStatus::Failed | NodeStatus::TimedOut
+        );
+        let would_hold = |e: &Edge| {
+            e.condition.is_none()
+                && !e.fallback
+                && !apb_core::graphutil::weighs_failure(playbook, &e.to, from)
+        };
+        let older = out.iter().any(|e| {
+            would_hold(e)
+                && state.routes(from, &e.to)
+                && state.hop_of_latest_run(from, &e.to)
+                && !state.policy_hop(from, &e.to)
+        });
+        let hold = failed && !older;
         let unconditional: Vec<&Edge> = out
             .iter()
             .copied()
-            .filter(|e| e.condition.is_none() && !e.fallback && available(e))
+            .filter(|e| {
+                e.condition.is_none() && !e.fallback && available(e) && !(hold && would_hold(e))
+            })
             .collect();
         if !unconditional.is_empty() && !refused {
             return unconditional;
@@ -1768,6 +1853,156 @@ mod route_eval_tests {
                 eval.checks.iter().map(|c| (c.index, c.rank)).collect();
             assert_eq!(checked, mine);
         }
+    }
+
+    #[test]
+    fn may_hold_nodes_match_the_held_edges_of_evaluate_route() {
+        let mut rng = Lcg(31);
+        let (mut holding, mut not) = (0, 0);
+        for _ in 0..1000 {
+            let (pb, _) = generated(&mut rng);
+            let mut s = RunState::default();
+            s.nodes.insert("s".into(), NodeStatus::Failed);
+            let held = evaluate_live_route(&pb, "s", &s)
+                .checks
+                .iter()
+                .any(|c| c.result == CheckResult::FailureHeld);
+            assert_eq!(may_hold_nodes(&pb).contains("s"), held, "{:?}", pb.edges);
+            match held {
+                true => holding += 1,
+                false => not += 1,
+            }
+        }
+        assert!(holding > 0 && not > 0, "{holding} {not}");
+    }
+
+    const CARRIED: &str = "schema: 2\nid: g\nname: g\nversion: 1.0.0\nnodes:\n  - { id: start, type: start }\n  - { id: s, type: prompt, prompt: s }\n  - { id: a, type: finish, outcome: success }\n  - { id: b, type: finish, outcome: failure }\nedges:\n  - { from: start, to: s }\n  - { from: s, to: a }\n  - { from: s, to: b, fallback: true }\n";
+
+    fn failed_s() -> RunState {
+        let mut s = RunState::default();
+        s.nodes.insert("s".into(), NodeStatus::Failed);
+        s.seqs.started.insert("s".into(), 10);
+        s
+    }
+
+    #[test]
+    fn a_journaled_carried_hop_is_not_re_routed() {
+        let pb = Playbook::from_yaml(CARRIED).unwrap();
+        // This build holds the edge and takes the fallback.
+        let s = failed_s();
+        let eval = evaluate_route_as_run(&pb, "s", &s);
+        assert_eq!(eval.checks[0].result, CheckResult::FailureHeld);
+        assert_eq!(eval.chosen, [2]);
+        // An older apb carried the failure along `s -> a`: that decision
+        // stands, and the fallback it never chose is not added.
+        let mut s = failed_s();
+        s.journaled_hops.insert(("s".into(), "a".into()));
+        s.seqs.hops.insert(("s".into(), "a".into()), 15);
+        assert_eq!(evaluate_route_as_run(&pb, "s", &s).chosen, [1]);
+        assert_eq!(
+            routed_targets(&pb, "s", &s),
+            BTreeSet::from(["a".to_string()])
+        );
+        // A hop of an earlier round is history: the rule holds again.
+        s.seqs.hops.insert(("s".into(), "a".into()), 5);
+        assert_eq!(evaluate_route_as_run(&pb, "s", &s).chosen, [2]);
+    }
+
+    #[test]
+    fn a_policy_hop_is_not_an_older_decision() {
+        // `r` is both an unconditional target and the failure handler: the
+        // policy hop this build journals into it is no carried hop, so the
+        // held `s -> w` stays held on every re-derivation.
+        let yaml = "schema: 2\nid: g\nname: g\nversion: 1.0.0\ndefaults: { on_failure: r }\nnodes:\n  - { id: start, type: start }\n  - { id: s, type: prompt, prompt: s }\n  - { id: w, type: finish, outcome: success }\n  - { id: r, type: finish, outcome: failure }\nedges:\n  - { from: start, to: s }\n  - { from: s, to: w }\n  - { from: s, to: r }\n";
+        let pb = Playbook::from_yaml(yaml).unwrap();
+        let mut s = failed_s();
+        s.journaled_hops.insert(("s".into(), "r".into()));
+        s.seqs.hops.insert(("s".into(), "r".into()), 15);
+        s.seqs.policy_hops.insert(("s".into(), "r".into()));
+        assert!(evaluate_route_as_run(&pb, "s", &s).chosen.is_empty());
+        assert_eq!(
+            routed_targets(&pb, "s", &s),
+            BTreeSet::from(["r".to_string()])
+        );
+    }
+
+    /// A join refused under `require: all_succeeded` finishes failed, but
+    /// its unconditional edge is left by the refusal, not held by the
+    /// failure: "why it did not run" must not read `failure_held` for it.
+    #[test]
+    fn a_refused_join_reports_no_held_edge() {
+        let yaml = "schema: 2\nid: g\nname: g\nversion: 1.0.0\nnodes:\n  - { id: start, type: start }\n  - { id: a, type: prompt, prompt: a }\n  - { id: b, type: prompt, prompt: b }\n  - { id: s, type: prompt, prompt: s }\n  - { id: report, type: finish, outcome: success }\n  - { id: fix, type: finish, outcome: failure }\nedges:\n  - { from: start, to: a }\n  - { from: start, to: b }\n  - { from: a, to: s, join: all, require: all_succeeded }\n  - { from: b, to: s, join: all, require: all_succeeded }\n  - { from: s, to: report }\n  - { from: s, to: fix, fallback: true }\n";
+        let pb = Playbook::from_yaml(yaml).unwrap();
+        let mut s = failed_s();
+        s.refused_joins.insert("s".into());
+        let eval = evaluate_live_route(&pb, "s", &s);
+        assert_eq!(eval.checks[0].result, CheckResult::NotReached);
+        assert_eq!(eval.chosen, [5]);
+        // The same node failing on its own holds the edge.
+        let eval = evaluate_live_route(&pb, "s", &failed_s());
+        assert_eq!(eval.checks[0].result, CheckResult::FailureHeld);
+    }
+
+    /// The negatives of the failure gate rule, one row each: only a failed
+    /// or timed-out source holds an unconditional edge, a bounded edge is
+    /// held while it is available and exhausted once spent, and a list node
+    /// or an implicit fan-in does not weigh a failure while an explicit join
+    /// does.
+    #[test]
+    fn the_rule_holds_only_a_failure_into_a_target_that_does_not_weigh_it() {
+        let head = "schema: 2\nid: g\nname: g\nversion: 1.0.0\nnodes:\n  - { id: start, type: start }\n  - { id: s, type: prompt, prompt: s }\n  - { id: o, type: prompt, prompt: o }\n  - { id: t, type: script, script: t.sh, runner: sh, list: { items: { inline: [{ id: one }] } } }\n  - { id: f, type: finish, outcome: failure }\nedges:\n  - { from: start, to: s }\n";
+        let pb = |edges: &str| Playbook::from_yaml(&format!("{head}{edges}")).unwrap();
+        let with = |status: NodeStatus| {
+            let mut s = failed_s();
+            s.nodes.insert("s".into(), status);
+            s
+        };
+        let first = |pb: &Playbook, s: &RunState| {
+            let eval = evaluate_live_route(pb, "s", s);
+            (eval.checks[0].result, eval.chosen)
+        };
+        // Only a failure is held; every other status goes on.
+        let carried = pb("  - { from: s, to: t }\n  - { from: s, to: f, fallback: true }\n");
+        for status in [
+            NodeStatus::Succeeded,
+            NodeStatus::Skipped,
+            NodeStatus::Cancelled,
+            NodeStatus::Interrupted,
+            NodeStatus::Unknown,
+        ] {
+            assert_eq!(
+                first(&carried, &with(status)),
+                (CheckResult::Matched, vec![1]),
+                "{status:?}"
+            );
+        }
+        for status in [NodeStatus::Failed, NodeStatus::TimedOut] {
+            assert_eq!(
+                first(&carried, &with(status)),
+                (CheckResult::FailureHeld, vec![2]),
+                "{status:?}"
+            );
+        }
+        // A bounded edge: held while available, exhausted once spent.
+        let bounded = pb("  - { from: s, to: o, max_traversals: 1 }\n  - { from: o, to: s }\n");
+        assert_eq!(
+            first(&bounded, &failed_s()),
+            (CheckResult::FailureHeld, vec![])
+        );
+        let mut spent = failed_s();
+        spent.edge_counts.insert(("s".into(), "o".into()), 1);
+        assert_eq!(first(&bounded, &spent), (CheckResult::Exhausted, vec![]));
+        // An implicit fan-in does not weigh the failure; an explicit join does.
+        let implicit = pb("  - { from: s, to: t }\n  - { from: o, to: t }\n");
+        assert_eq!(
+            first(&implicit, &failed_s()),
+            (CheckResult::FailureHeld, vec![])
+        );
+        let explicit = pb("  - { from: s, to: t, join: all }\n  - { from: o, to: t, join: all }\n");
+        assert_eq!(
+            first(&explicit, &failed_s()),
+            (CheckResult::Matched, vec![1])
+        );
     }
 
     #[test]

@@ -1292,7 +1292,9 @@ fn a_child_of_a_publish_only_run_is_held_to_it() {
     seed(&f, WORK, &[], "");
     common::seed_main(&f.root);
     // The parent is publish_only; its sub-playbook runs an agent outside
-    // any sandbox, which could push with the operator's credentials.
+    // any sandbox, which could push with the operator's credentials. The
+    // refused sub-playbook fails, and a pair of status edges carries the run
+    // on to the publish step whatever its status.
     let parent = playbook(&[], "")
         .replace("version: 1.0.0\n", "version: 1.0.0\npublish_only: true\n")
         .replace(
@@ -1301,7 +1303,7 @@ fn a_child_of_a_publish_only_run_is_held_to_it() {
         )
         .replace(
             "  - { from: start, to: work }",
-            "  - { from: start, to: sub }\n  - { from: sub, to: work }",
+            "  - { from: start, to: sub }\n  - { from: sub, to: work, condition: { type: node_status, node: sub, equals: success } }\n  - { from: sub, to: work, condition: { type: node_status, node: sub, equals: failure } }",
         );
     seed_playbook(&f.root, "pub", &parent);
     seed_playbook(

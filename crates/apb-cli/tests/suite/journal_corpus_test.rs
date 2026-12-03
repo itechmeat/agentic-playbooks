@@ -190,6 +190,8 @@ const V025: &str = "v0.25.0";
 const FREEZE_READER: &str = "v1.0.0-beta.7";
 /// The release candidate of 1.0.0, the first release with the freeze.
 const RC1: &str = "v1.0.0-rc.1";
+/// The stable 1.0.0, the release before the failure gate rule.
+const V100: &str = "v1.0.0";
 
 /// The writer playbook and the sub-playbook it calls.
 const PLAYBOOKS: [&str; 2] = ["corpus", "corpus-child"];
@@ -2387,13 +2389,25 @@ fn d9_killed_during_the_delay_new_resume_keeps_max_retries() {
         "row D9: killed during the delay"
     );
     fs::remove_file(case.root().join("hold")).unwrap();
-    // The resume parks at the review gate once both branches ended; it is
-    // killed there.
+    // The resume ends the run once both branches ended: `flaky`'s last
+    // failure stops it there (an unconditional edge does not carry a
+    // failure), and the gate is never asked.
     let resume = case.spawn(&new, &["resume", &run]);
-    let journal = case.wait_journal(&run, "the review gate after flaky's end", |j| {
-        j.iter().any(|e| e["type"] == "review_requested")
+    let journal = case.wait_journal(&run, "the run's end after flaky's failure", |j| {
+        j.iter().any(|e| e["type"] == "run_finished")
     });
     drop(resume);
+    assert!(
+        !journal.iter().any(|e| e["type"] == "review_requested"),
+        "row D9: the gate is never asked:\n{}",
+        summary(&journal)
+    );
+    assert_eq!(
+        last_of(&journal, "run_error").map(|e| e["node"].clone()),
+        Some(Value::from("flaky")),
+        "row D9: {}",
+        summary(&journal)
+    );
     case.forget_driver(&run);
     let of_flaky = |kind: &str| {
         journal
@@ -2410,8 +2424,10 @@ fn d9_killed_during_the_delay_new_resume_keeps_max_retries() {
     assert_eq!(of_flaky("retry_deferred"), 1, "row D9: one deferral");
     let calls = fs::read_to_string(case.dir.path().join("calls")).unwrap_or_default();
     assert_eq!(calls.len(), 2, "row D9: the agent ran twice");
-    let finished = last_of(&journal, "node_finished")
-        .filter(|e| e["node"] == "flaky")
+    let finished = journal
+        .iter()
+        .rev()
+        .find(|e| e["type"] == "node_finished" && e["node"] == "flaky")
         .map(|e| e["status"].clone());
     assert_eq!(
         finished,
@@ -2846,8 +2862,8 @@ fn d11_old_binaries_load_the_newer_playbook_fields() {
         "row D11: {}",
         summary(&journal)
     );
-    // The failure went on along the unconditional edge, so the run fails
-    // at its end naming the node.
+    // An unconditional edge does not carry the failure: the run stops at
+    // `look`, naming the node.
     assert_eq!(
         last_of(&journal, "run_error").map(|e| e["node"].clone()),
         Some(Value::from("look")),
@@ -2882,6 +2898,87 @@ fn d11_old_binaries_load_the_newer_playbook_fields() {
         case.kill_driver(&run);
         case.save();
         case.approve_and_resume(&old, &run);
+    }
+}
+
+/// A script gate that fails, with one unconditional edge to a step that
+/// writes: this binary holds the edge and stops the run at the gate.
+const HELD_GATE: &str = r#"schema: 2
+id: corpus-held
+name: Journal corpus held gate
+version: 1.0.0
+nodes:
+  - { id: start, type: start }
+  - { id: check, type: script, script: "scripts/check.sh", runner: sh }
+  - { id: write, type: script, script: "scripts/write.sh", runner: sh }
+  - { id: ok, type: finish, outcome: success }
+edges:
+  - { from: start, to: check }
+  - { from: check, to: write }
+  - { from: write, to: ok }
+"#;
+
+const CHECK_FAILS_SH: &str = "echo 'gate refused'\nexit 1\n";
+
+/// The failure gate rule: this binary writes a run that stops at a held
+/// gate, with the guard naming `failure_held` after the gate's failed
+/// finish. Each released binary refuses to continue it (`apb resume
+/// --from-node check`, which would run the gate and carry a new failure on),
+/// writes nothing, never runs the writer, and its `apb stop` goes through.
+#[test]
+fn a_held_run_is_refused_by_the_released_binaries() {
+    let new = new_binary();
+    let mut case = Case::new("held gate");
+    case.seed_inline(
+        &new,
+        "corpus-held",
+        HELD_GATE,
+        &[("check.sh", CHECK_FAILS_SH), ("write.sh", WRITE_SH)],
+    );
+    let ran = case.run(&new, &["run", "corpus-held"]);
+    assert_eq!(ran.code, Some(1), "held gate: the new run fails: {ran:?}");
+    let run = only_run_id(&case);
+    let journal = case.journal(&run);
+    let finish = journal
+        .iter()
+        .position(|e| e["type"] == "node_finished" && e["node"] == "check")
+        .expect("the gate finished");
+    assert_eq!(journal[finish]["status"], "failed");
+    assert_eq!(
+        journal[finish + 1]["requires"],
+        serde_json::json!(["failure_held"]),
+        "held gate: the guard follows the failed finish: {}",
+        summary(&journal)
+    );
+    assert!(!case.root().join("written.txt").exists());
+    case.save();
+    let mut stable_seen = false;
+    for tag in [V100, RC1, FREEZE_READER, BETA1, V025] {
+        let Some(old) = old_binary(tag, &case) else {
+            continue;
+        };
+        stable_seen |= tag == V100;
+        let name = format!("held gate: {}", label(&old));
+        case.restore();
+        let before = case.journal_bytes(&run);
+        let ran = case.run(&old, &["resume", &run, "--from-node", "check"]);
+        assert!(
+            !ran.ok() && ran.stderr.contains("written by a newer apb"),
+            "{name}: refuses to continue the run: {ran:?}"
+        );
+        assert_eq!(case.journal_bytes(&run), before, "{name}: wrote nothing");
+        assert!(
+            !case.root().join("written.txt").exists(),
+            "{name}: the writer never ran"
+        );
+        case.restore();
+        let ran = case.run(&old, &["stop", &run]);
+        assert!(ran.ok(), "{name}: stop goes through: {ran:?}");
+    }
+    // The stable binary is the one most installs run: CI builds it
+    // (`OLD_APB_TAGS`), and the corpus requires it there.
+    if std::env::var("APB_CORPUS_REQUIRED").is_ok_and(|v| v == "1") {
+        assert!(stable_seen, "held gate: the {V100} binary was checked");
     }
 }
 

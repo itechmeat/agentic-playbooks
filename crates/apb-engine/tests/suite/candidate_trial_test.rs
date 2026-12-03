@@ -259,7 +259,12 @@ fn a_failed_trial_rejects_the_candidate_and_the_next_run_uses_current() {
     assert_eq!(chosen.as_deref(), Some("1.0.1"));
     assert_eq!(outcome, RunStatus::Failed);
     let events = events_of(root, &second);
-    let n = events.len();
+    // The run guard the held failure named follows the run's end.
+    let n = events
+        .iter()
+        .rposition(|e| matches!(e, EventPayload::RunFinished { .. }))
+        .unwrap()
+        + 1;
     assert!(
         matches!(&events[n - 2], EventPayload::CandidateRejected { version, run_id, .. } if version == "1.0.1" && *run_id == second),
         "{:?}",

@@ -243,6 +243,23 @@ fn supervise_with_scope_global_is_refused() {
     assert_eq!(run_count(dir.path()), 0, "no run directory");
 }
 
+/// The refusal names the other way: a run without supervision, repaired
+/// from `run_wait`'s repair object when it fails.
+#[test]
+fn supervise_global_unsupported_names_the_other_way() {
+    let (dir, cfg) = fixture("gway", "global prompt", false);
+    apb(cfg.path())
+        .args(["run", "gway", "--scope", "global", "--supervise"])
+        .current_dir(dir.path())
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("supervise_global_unsupported"))
+        .stderr(predicate::str::contains(
+            "start it without supervision; when a run fails, run_wait returns repair with the next actions",
+        ));
+    assert_eq!(run_count(dir.path()), 0, "no run directory");
+}
+
 #[test]
 fn remember_with_scope_global_keys_the_global_playbook() {
     let (dir, cfg) = fixture("dup", "global prompt", false);

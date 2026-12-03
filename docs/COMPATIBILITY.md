@@ -71,7 +71,9 @@ may be merged or retired); the minimum Rust version of `cargo install`
 may rise in a minor release; the native build tools a cargo install needs
 (a C compiler and linker); the results of MCP
 tools the host integration does not list, and result variants no document
-names; the values (not the keys) of a frozen result other than the
+names; the descriptions of MCP tools and of their arguments (the wire test
+of an old MCP revision pins two tool definitions whole, and is re-recorded
+when one of their descriptions changes); the values (not the keys) of a frozen result other than the
 machine codes; files signed by other means than `SignedDoc` (grade files,
 the discovery result store, remembered run input); the workspace
 registry `<config_dir>/projects.json` (the `projects_list` answer names
@@ -80,7 +82,10 @@ store of a foreign writer reads it); the intent file of an
 interrupted `current` move; the per-incarnation trigger journal files and
 the listener heartbeat `<config_dir>/trigger-listener.json`; the trigger
 journal's decision records, where `trigger_test` is not a tool a host is
-told to read.
+told to read; how the engine routes a failed node (each change is named in
+the release notes; since 1.1 an unconditional edge does not carry a
+failure, and a run in which this held an edge carries the run guard
+`failure_held`, so an older apb refuses to continue it).
 
 ## How it is guarded
 
@@ -123,7 +128,8 @@ expectation of what the reader decides from it.
 
 The released binary corpus, `crates/apb-cli/tests/suite/journal_corpus_test.rs`,
 runs released binaries (`v0.25.0`, `v1.0.0-beta.1`, the freeze
-reader `v1.0.0-beta.7` and the release candidate `v1.0.0-rc.1`) and this one against each other's run journals:
+reader `v1.0.0-beta.7`, the release candidate `v1.0.0-rc.1` and the stable
+`v1.0.0`) and this one against each other's run journals:
 each writes a run the other reads, resumes and stops. It covers the
 journal only; the other frozen files are checked against the fixtures
 above, not against files an earlier release wrote. The old binaries come

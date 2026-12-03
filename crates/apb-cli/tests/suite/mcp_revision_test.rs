@@ -4,9 +4,12 @@
 //! (`server/discover` with per-request `_meta`) to the same binary, and pin
 //! what an old host relies on in a fixture: the envelopes, the sorted tool
 //! names and the definitions of two named tools only, never the whole tool
-//! list. A tool added or removed changes only the name list; re-record the
-//! fixture with `APB_RECORD_MCP_FIXTURE=1` in the change that adds or removes
-//! it, never to hide an envelope difference.
+//! list. A tool added or removed changes only the name list; a pinned tool
+//! whose description changes changes its definition (descriptions are not
+//! frozen, docs/COMPATIBILITY.md). Re-record the fixture with
+//! `APB_RECORD_MCP_FIXTURE=1` in the change that adds or removes a tool or
+//! changes a pinned tool's description, never to hide an envelope
+//! difference.
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};

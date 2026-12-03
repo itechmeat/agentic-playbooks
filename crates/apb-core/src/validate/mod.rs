@@ -67,8 +67,8 @@ pub use decisions::{
 };
 use forks::{check_forks, check_join_requires};
 use graph::{
-    check_conditions, check_cycles, check_edges, check_edges_exist, check_failure_policy,
-    check_joins, check_reachability, check_start_finish, check_unique_ids,
+    check_conditions, check_cycles, check_edges, check_edges_exist, check_failure_gates,
+    check_failure_policy, check_joins, check_reachability, check_start_finish, check_unique_ids,
 };
 pub use guarded::{GuardedFeature, guarded_features};
 use judge::{check_judge_edges, check_judge_nodes};
@@ -475,6 +475,7 @@ pub fn validate(playbook: &Playbook, ctx: &ValidationContext) -> ValidationRepor
     if r.is_valid() {
         check_reachability(playbook, &mut r); // V07, V08
         check_conditions(playbook, &mut r); // V09, V10
+        check_failure_gates(playbook, &mut r); // V350
         check_cycles(playbook, &mut r); // V11
         check_joins(playbook, &mut r); // V36, V37
         check_forks(playbook, &mut r); // V77, V78 (issue #195)
@@ -2023,5 +2024,150 @@ mod decision_model_tests {
             "  - { id: gate, type: human_review, options: [approve, needs_changes], auto_decide: { allow: [needs_changes] } }\n",
         );
         assert!(ask(&auto));
+    }
+}
+
+#[cfg(test)]
+mod failure_gate_tests {
+    use super::*;
+    use crate::schema::Playbook;
+
+    /// A script gate `check` with one unconditional edge into the agent step
+    /// `write` before the finish; `head` adds top-level keys, `extra` nodes
+    /// and `edges` edges.
+    fn gate(head: &str, extra: &str, edges: &str) -> Playbook {
+        Playbook::from_yaml(&format!(
+            "schema: 2\nid: p\nname: p\nversion: 1.0.0\ndefaults: {{ profile: x{head} }}\nnodes:\n  - {{ id: start, type: start }}\n  - {{ id: check, type: script, script: scripts/check.sh, runner: sh }}\n  - {{ id: write, type: agent_task, prompt: write }}\n{extra}  - {{ id: done, type: finish, outcome: success }}\nedges:\n  - {{ from: start, to: check }}\n{edges}  - {{ from: write, to: done }}\n"
+        ))
+        .unwrap()
+    }
+
+    const CARRY: &str = "  - { from: check, to: write }\n";
+
+    fn issues(pb: &Playbook) -> Vec<(&'static str, Severity, String)> {
+        validate(pb, &ValidationContext::default())
+            .issues
+            .into_iter()
+            .map(|i| (i.code, i.severity, i.message))
+            .collect()
+    }
+
+    fn v350(pb: &Playbook) -> Vec<(Severity, String)> {
+        issues(pb)
+            .into_iter()
+            .filter(|(c, _, _)| *c == "V350")
+            .map(|(_, s, m)| (s, m))
+            .collect()
+    }
+
+    #[test]
+    fn v350_fires_on_a_script_gate_before_a_writer() {
+        let found = v350(&gate("", "", CARRY));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, Severity::Warning);
+    }
+
+    #[test]
+    fn v350_names_the_gate_and_the_target() {
+        let found = v350(&gate("", "", CARRY));
+        let message = &found[0].1;
+        for part in [
+            "`check`",
+            "`write`",
+            "defaults.on_failure: stop",
+            "`fallback` edge",
+            "pair of `node_status` edges",
+        ] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        let issue = validate(&gate("", "", CARRY), &ValidationContext::default())
+            .issues
+            .into_iter()
+            .find(|i| i.code == "V350")
+            .unwrap();
+        assert_eq!(issue.node.as_deref(), Some("check"));
+    }
+
+    #[test]
+    fn v350_is_silent_with_on_failure_stop() {
+        assert!(v350(&gate(", on_failure: stop", "", CARRY)).is_empty());
+    }
+
+    #[test]
+    fn v350_is_silent_with_a_named_handler() {
+        let pb = gate(
+            ", on_failure: rescue",
+            "  - { id: rescue, type: finish, outcome: failure }\n",
+            CARRY,
+        );
+        assert!(v350(&pb).is_empty());
+    }
+
+    #[test]
+    fn v350_is_silent_with_a_fallback_edge() {
+        let pb = gate(
+            "",
+            "  - { id: bad, type: finish, outcome: failure }\n",
+            "  - { from: check, to: write }\n  - { from: check, to: bad, fallback: true }\n",
+        );
+        assert!(v350(&pb).is_empty(), "{:?}", issues(&pb));
+    }
+
+    #[test]
+    fn v350_is_silent_when_the_target_routes_on_the_script() {
+        let pb = Playbook::from_yaml(
+            "schema: 2\nid: p\nname: p\nversion: 1.0.0\nnodes:\n  - { id: start, type: start }\n  - { id: build, type: script, script: scripts/b.sh, runner: sh }\n  - { id: check, type: condition }\n  - { id: done, type: finish, outcome: success }\n  - { id: bad, type: finish, outcome: failure }\nedges:\n  - { from: start, to: build }\n  - { from: build, to: check }\n  - { from: check, to: done, condition: { type: node_status, node: build, equals: success } }\n  - { from: check, to: bad, condition: { type: node_status, node: build, equals: failure } }\n",
+        )
+        .unwrap();
+        assert!(v350(&pb).is_empty(), "{:?}", issues(&pb));
+    }
+
+    #[test]
+    fn v350_is_silent_before_a_finish() {
+        let pb = Playbook::from_yaml(
+            "schema: 2\nid: p\nname: p\nversion: 1.0.0\nnodes:\n  - { id: start, type: start }\n  - { id: check, type: script, script: scripts/c.sh, runner: sh }\n  - { id: done, type: finish, outcome: success }\nedges:\n  - { from: start, to: check }\n  - { from: check, to: done }\n",
+        )
+        .unwrap();
+        assert!(v350(&pb).is_empty(), "{:?}", issues(&pb));
+    }
+
+    #[test]
+    fn v350_is_silent_on_an_agent_task() {
+        let pb = Playbook::from_yaml(
+            "schema: 2\nid: p\nname: p\nversion: 1.0.0\ndefaults: { profile: x }\nnodes:\n  - { id: start, type: start }\n  - { id: check, type: agent_task, prompt: check }\n  - { id: write, type: agent_task, prompt: write }\n  - { id: done, type: finish, outcome: success }\nedges:\n  - { from: start, to: check }\n  - { from: check, to: write }\n  - { from: write, to: done }\n",
+        )
+        .unwrap();
+        assert!(v350(&pb).is_empty(), "{:?}", issues(&pb));
+    }
+
+    #[test]
+    fn v350_is_silent_on_a_definition_with_an_error() {
+        // An edge into a node that does not exist (an error) beside the
+        // carrying edge.
+        let pb = gate(
+            "",
+            "",
+            "  - { from: check, to: write }\n  - { from: check, to: nowhere }\n",
+        );
+        let all = issues(&pb);
+        assert!(all.iter().any(|(_, s, _)| *s == Severity::Error), "{all:?}");
+        assert!(v350(&pb).is_empty(), "{all:?}");
+    }
+
+    #[test]
+    fn the_pair_of_status_edges_to_one_target_validates_without_v34_v39_or_v350() {
+        let pb = gate(
+            "",
+            "",
+            "  - { from: check, to: write, condition: { type: node_status, node: check, equals: success } }\n  - { from: check, to: write, condition: { type: node_status, node: check, equals: failure } }\n",
+        );
+        let all = issues(&pb);
+        for code in ["V34", "V39", "V350"] {
+            assert!(!all.iter().any(|(c, _, _)| *c == code), "{code}: {all:?}");
+        }
+        assert!(
+            validate(&pb, &ValidationContext::default()).is_valid(),
+            "{all:?}"
+        );
     }
 }

@@ -130,10 +130,10 @@ fn bounded_loop_exhausts_then_dead_ends_at_review() {
     }
     // review fails every time; after two traversals of review->fix the bounded
     // edge is non-matching and review->done never matches (review failed), so
-    // the run dead-ends at review (the existing no-edge behavior). Issue #42
+    // the run stops at review, whose failure no edge takes. Issue #42
     // finding 3: this used to surface as a bare `Err` with no explanation in
     // the log; `run()` now comes back `Ok` with the run recorded `Failed` and
-    // a `RunError` event naming why.
+    // a `RunError` event naming the node.
     let res = run(dir.path(), "loopedge", None, RunOptions::default()).unwrap();
     unsafe {
         std::env::remove_var("APB_AGENT_CMD");
@@ -142,13 +142,17 @@ fn bounded_loop_exhausts_then_dead_ends_at_review() {
 
     assert_eq!(res.outcome, RunStatus::Failed);
     let events = read_all(&dir.path().join(".apb/runs").join(&res.run_id)).unwrap();
-    let reason = events.iter().find_map(|e| match &e.payload {
-        EventPayload::RunError { reason, .. } => Some(reason.clone()),
+    let error = events.iter().find_map(|e| match &e.payload {
+        EventPayload::RunError { node, reason } => Some((node.clone(), reason.clone())),
         _ => None,
     });
-    assert!(
-        reason.is_some_and(|r| r.contains("no outgoing edge")),
-        "expected a RunError naming the dead end, got {events:?}"
+    assert_eq!(
+        error,
+        Some((
+            Some("review".to_string()),
+            "agent exited with Some(1): failing".to_string()
+        )),
+        "expected a RunError naming the failed review with its output, got {events:?}"
     );
 
     assert_eq!(

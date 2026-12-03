@@ -156,10 +156,11 @@
     )
   }
 
-  // The launch nonce and the waiting retry the last resume carried, for
-  // its consent retry.
+  // The launch nonce, the waiting retry and the node to re-run from the
+  // last resume carried, for its consent retry.
   let resumeLaunchNonce: string | undefined
   let resumeRetry: { node?: string } | undefined
+  let resumeFrom: string | undefined
 
   async function resume(
     key: string,
@@ -167,14 +168,22 @@
     consentNonce?: string,
     launchNonce?: string,
     retryNow?: { node?: string },
+    fromNode?: string,
   ) {
     busy = key
     resumeLaunchNonce = launchNonce
     resumeRetry = retryNow
+    resumeFrom = fromNode
     try {
       // A waiting retry started now: a live run only starts the retry, a
-      // released or paused one is resumed with it due.
-      const out = await resumeRun(target, workspace, { consentNonce, launchNonce, ...(retryNow ? { retryNow } : {}) })
+      // released or paused one is resumed with it due. A failed run's
+      // repair re-runs its node (`from_node`).
+      const out = await resumeRun(target, workspace, {
+        consentNonce,
+        launchNonce,
+        ...(retryNow ? { retryNow } : {}),
+        ...(fromNode ? { fromNode } : {}),
+      })
       toast.success(retryNow ? (out?.live ? 'Retry started' : 'Run resumed with the retry due') : 'Run resumed')
       void reload()
     } catch (e) {
@@ -185,7 +194,7 @@
       if (launchNext?.kind === 'confirm') {
         const nonce = launchNext.confirmation.nonce
         launchAsked = launchQuestion(launchNext)
-        launchRetry = () => void resume(key, target, consentNonce, nonce, retryNow)
+        launchRetry = () => void resume(key, target, consentNonce, nonce, retryNow, fromNode)
         launchOpen = true
       } else if (launchNext) {
         toast.error('Resume refused', { description: launchNext.message })
@@ -242,6 +251,7 @@
 
 {#snippet commandLine(a: NextAction)}
   {@const line = cliLine(a)}
+  {@const editId = a.code === 'patch_playbook' ? givenArg(a, 'id') : undefined}
   {#if line}
     <div class="cli" data-testid="next-action-cli">
       <code class="line">{line}</code>
@@ -249,6 +259,12 @@
     </div>
   {:else if a.code.startsWith('supervisor_')}
     <p class="muted" data-testid="next-action-supervisor">The run's supervisor takes this.</p>
+  {:else if editId}
+    <!-- A project run's patch (the only run that gets one): the editor of
+         the playbook, or MCP playbook_update. -->
+    <p class="muted" data-testid="next-action-edit">
+      Change it in the <a href={`#/edit/${encodeURIComponent(workspace)}/${encodeURIComponent(editId)}`}>playbook editor</a>, or with MCP playbook_update.
+    </p>
   {:else}
     <p class="muted" data-testid="next-action-no-line">No command line came with this action.</p>
   {/if}
@@ -361,14 +377,15 @@
                 </Button>
               </div>
             {:else if a.code === 'resume_run'}
+              {@const fromNode = givenArg(a, 'from_node')}
               <div class="buttons">
                 <Button
                   size="sm"
                   data-testid="next-action-resume"
                   disabled={!a.ready || busy !== null}
-                  onclick={() => resume(key, a.run_id)}
+                  onclick={() => resume(key, a.run_id, undefined, undefined, undefined, fromNode)}
                 >
-                  Resume
+                  {fromNode ? `Re-run ${fromNode}` : 'Resume'}
                 </Button>
               </div>
             {:else if a.code === 'retry_now'}
@@ -428,7 +445,7 @@
   subRun={resumeTarget && resumeTarget !== runId ? resumeTarget : null}
   onconfirm={() => {
     if (resumeTarget)
-      void resume(`resume:${resumeTarget}`, resumeTarget, irreversibleNonce, resumeLaunchNonce, resumeRetry)
+      void resume(`resume:${resumeTarget}`, resumeTarget, irreversibleNonce, resumeLaunchNonce, resumeRetry, resumeFrom)
   }}
 />
 

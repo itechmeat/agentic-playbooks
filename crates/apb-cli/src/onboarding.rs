@@ -448,6 +448,14 @@ mod tests {
         assert!(!PLAYBOOK_BLOCK.contains('!'));
     }
 
+    /// A run that ends failed is the driver's to repair: the block names
+    /// the tool the repair comes back from.
+    #[test]
+    fn the_standing_block_names_the_repair_duty() {
+        assert!(PLAYBOOK_BLOCK.contains("Three duties"));
+        assert!(PLAYBOOK_BLOCK.contains("run_wait"));
+    }
+
     #[test]
     fn feedback_doc_and_asset_do_not_drift() {
         let doc = include_str!("../../../docs/FEEDBACK-LOOP.md");

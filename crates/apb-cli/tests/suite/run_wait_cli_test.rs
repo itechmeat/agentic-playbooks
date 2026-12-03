@@ -83,6 +83,87 @@ fn detach_then_wait_reports_the_gate_and_the_outcome_by_exit_code() {
     assert_eq!(out.status.code(), Some(2));
 }
 
+/// A script gate that fails with one unconditional edge to a writer: the
+/// run stops at the gate.
+const WF_GATE: &str = r#"
+schema: 2
+id: gate
+name: Gate
+version: 1.0.0
+nodes:
+  - { id: start, type: start }
+  - { id: check, type: script, script: "scripts/check.sh", runner: sh }
+  - { id: write, type: script, script: "scripts/check.sh", runner: sh }
+  - { id: done, type: finish, outcome: success }
+edges:
+  - { from: start, to: check }
+  - { from: check, to: write }
+  - { from: write, to: done }
+"#;
+
+/// A project whose `gate` run ended failed at `check`; its run id.
+fn failed_gate_run(root: &Path) -> String {
+    seed(root);
+    let vdir = root.join(".apb/playbooks/gate/1.0.0");
+    fs::create_dir_all(vdir.join("scripts")).unwrap();
+    fs::write(vdir.join("playbook.yaml"), WF_GATE).unwrap();
+    fs::write(
+        vdir.join("scripts/check.sh"),
+        "echo 'gate refused'\nexit 1\n",
+    )
+    .unwrap();
+    fs::write(root.join(".apb/playbooks/gate/current"), "1.0.0").unwrap();
+    let out = apb_in(root, &["run", "gate", "--detach"]);
+    assert!(out.status.success(), "run --detach failed: {out:?}");
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .strip_prefix("run started: ")
+        .expect("a run id")
+        .to_string()
+}
+
+#[test]
+fn apb_wait_prints_the_duty_on_a_failed_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let run_id = failed_gate_run(dir.path());
+    let duty = apb_engine::host_task::DRIVER_REPAIR_CONTRACT;
+    for follow in [false, true] {
+        let mut args = vec!["wait", run_id.as_str()];
+        if follow {
+            args.push("--follow-auto");
+        }
+        let out = apb_in(dir.path(), &args);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stdout}");
+        assert!(stdout.contains("finished: failed"), "{stdout}");
+        assert!(stdout.contains(duty), "{args:?}: {stdout}");
+    }
+}
+
+#[test]
+fn apb_runs_prints_the_repair_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let run_id = failed_gate_run(dir.path());
+    let out = apb_in(dir.path(), &["wait", &run_id]);
+    assert_eq!(out.status.code(), Some(1));
+    let out = apb_in(dir.path(), &["runs", &run_id]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "$ apb run --scope=project --continued-from={run_id} gate"
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("$ apb resume --from-node=check {run_id}")),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("(MCP playbook_update, or the dashboard's editor)"),
+        "{stdout}"
+    );
+}
+
 #[test]
 fn wait_times_out_with_its_own_exit_code() {
     let dir = tempfile::tempdir().unwrap();

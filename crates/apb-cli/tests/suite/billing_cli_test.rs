@@ -557,7 +557,13 @@ fn a_mid_run_switch_to_billed_fails_an_unattended_run_at_once() {
             && reason.contains("codex: billed"),
         "{reason}"
     );
-    let last = events.last().unwrap();
+    // The run guard the held failure of `work` named follows every
+    // checkpoint, the run's end included.
+    let last = events
+        .iter()
+        .rev()
+        .find(|e| e["type"] != "run_guard")
+        .unwrap();
     assert_eq!(last["type"], "run_finished", "{last}");
     assert_eq!(last["outcome"], "failed", "{last}");
 }

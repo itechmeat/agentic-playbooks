@@ -319,6 +319,9 @@ pub struct NodeSeqs {
     pub started: BTreeMap<String, u64>,
     pub finished: BTreeMap<String, u64>,
     pub hops: BTreeMap<(String, String), u64>,
+    /// The hops whose latest `edge_traversed` was a `defaults.on_failure`
+    /// policy route (`via_policy`), not a traversal of a declared edge.
+    pub policy_hops: BTreeSet<(String, String)>,
 }
 
 /// One revival in force (see [`RunState::revivals`]).
@@ -390,6 +393,15 @@ impl RunState {
             (Some(hop), Some(start)) => hop > start,
             _ => true,
         }
+    }
+
+    /// Whether the latest journaled hop `from -> to` was a
+    /// `defaults.on_failure` policy route rather than a traversal of a
+    /// declared edge.
+    pub fn policy_hop(&self, from: &str, to: &str) -> bool {
+        self.seqs
+            .policy_hops
+            .contains(&(from.to_string(), to.to_string()))
     }
 
     /// Whether `join` already consumed `source`'s latest finish: the join's
@@ -874,6 +886,10 @@ impl RunState {
                 } => {
                     s.journaled_hops.insert((from.clone(), to.clone()));
                     s.seqs.hops.insert((from.clone(), to.clone()), e.seq);
+                    match via_policy {
+                        true => s.seqs.policy_hops.insert((from.clone(), to.clone())),
+                        false => s.seqs.policy_hops.remove(&(from.clone(), to.clone())),
+                    };
                     if s.revived.contains(to) && !s.revived.contains(from) {
                         s.delivered_since_revival
                             .insert((from.clone(), to.clone()));

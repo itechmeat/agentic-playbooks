@@ -181,12 +181,12 @@ pub const CODES: &[(&str, &[Severity], &str)] = &[
     (
         "V39",
         &[Severity::Warning],
-        "a review_status edge on a condition the source node never sets",
+        "conditional edges off a non-condition node cover only one of success and failure and declare no fallback",
     ),
     (
         "V40",
         &[Severity::Warning],
-        "a review_status edge whose node is not reachable before the review decides",
+        "a condition on a non-condition node references a node that cannot execute before it",
     ),
     (
         "V41",
@@ -1110,6 +1110,11 @@ pub const CODES: &[(&str, &[Severity], &str)] = &[
         "V340",
         &[Severity::Error],
         "a string of the definition references a secret: true param ({{params.<name>}}, with or without spaces inside the braces), mapping keys included",
+    ),
+    (
+        "V350",
+        &[Severity::Warning],
+        "a script node's failure stops the run because its unconditional edges do not carry it",
     ),
 ];
 

@@ -455,3 +455,56 @@ async fn a_signed_in_retry_now_is_journaled_as_the_operators() {
         serde_json::json!({"type": "retry_expedited", "node": "ask", "by": "operator"})
     );
 }
+
+/// A run that ended failed at its node `check`, as the journal says.
+fn seed_failed(root: &Path) -> String {
+    let run_id = "run-f-1".to_string();
+    let dir = root.join(".apb/runs").join(&run_id);
+    fs::create_dir_all(&dir).unwrap();
+    let lines = [
+        r#"{"seq":0,"ts":1,"type":"run_started","playbook":"p","version":"1.0.0"}"#,
+        r#"{"seq":1,"ts":2,"type":"node_started","node":"check","attempt":1}"#,
+        r#"{"seq":2,"ts":3,"type":"node_finished","node":"check","status":"failed","attempt":1,"output":"gate refused"}"#,
+        r#"{"seq":3,"ts":4,"type":"run_error","node":"check","reason":"gate refused"}"#,
+        r#"{"seq":4,"ts":5,"type":"run_finished","outcome":"failed"}"#,
+    ];
+    fs::write(dir.join("events.jsonl"), lines.join("\n") + "\n").unwrap();
+    run_id
+}
+
+/// The run detail of a failed run carries its repair object and the
+/// repair actions; a succeeded run's carries none.
+#[tokio::test]
+async fn run_detail_of_a_failed_run_carries_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    apb_core::registry::init_project(dir.path()).unwrap();
+    let run_id = seed_failed(dir.path());
+    let app = build_router(AppState::new(dir.path().to_path_buf()));
+    let (status, detail) = call(app, "GET", &format!("/api/runs/{run_id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let repair = &detail["repair"];
+    assert_eq!(repair["node"], "check", "{detail}");
+    assert_eq!(repair["status"], "failed");
+    assert_eq!(repair["output"], "gate refused");
+    assert_eq!(repair["patchable"], true);
+    let codes: Vec<&str> = detail["next_actions"]["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            "patch_playbook",
+            "rerun_from_run",
+            "resume_run",
+            "read_report"
+        ]
+    );
+
+    let ok = seed_unknown_send(dir.path());
+    let app = build_router(AppState::new(dir.path().to_path_buf()));
+    let (_, detail) = call(app, "GET", &format!("/api/runs/{ok}"), None).await;
+    assert!(detail.get("repair").is_none(), "{detail}");
+}

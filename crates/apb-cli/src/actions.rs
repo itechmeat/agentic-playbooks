@@ -32,6 +32,10 @@ pub(crate) fn lines(actions: &RunActions) -> Vec<String> {
         out.push(format!("next: {}", text(&a.reason)));
         match render(a, &BTreeMap::new()) {
             Some(cmd) => out.push(format!("  $ {}", sanitize_command(&cmd.line()))),
+            // The CLI has no update of a playbook.
+            None if a.code == ActionCode::PatchPlaybook => {
+                out.push("  (MCP playbook_update, or the dashboard's editor)".into())
+            }
             None => out.push("  (the run's supervisor takes this)".into()),
         }
         if let Some(r) = a.caller_refusal {
@@ -590,6 +594,81 @@ mod tests {
             reminder: 0,
         };
         assert!(command_for(&[retry], "r-1", &wake, None).is_none());
+    }
+
+    /// The repair commands of a failed run read back: the rerun as a new
+    /// run linked to the failed one, the resume as a re-run of the node.
+    #[test]
+    fn the_repair_commands_read_back() {
+        let given = |name: &str, value: &str| ActionArg {
+            name: name.into(),
+            value: ArgValue::Given {
+                value: value.into(),
+            },
+            required: true,
+        };
+        let rerun = action(
+            ActionCode::RerunFromRun,
+            "r-1",
+            Some("check"),
+            vec![
+                given("id", "p"),
+                given("scope", "global"),
+                given("continued_from", "r-1"),
+                ActionArg {
+                    required: false,
+                    ..supplied("params")
+                },
+            ],
+        );
+        match round_trip(&rerun, &BTreeMap::new()) {
+            Command::Run(args) => {
+                assert_eq!(args.name, "p");
+                assert_eq!(args.scope, "global");
+                assert_eq!(args.continued_from.as_deref(), Some("r-1"));
+            }
+            _ => panic!("not a run"),
+        }
+        let resume = action(
+            ActionCode::ResumeRun,
+            "r-1",
+            Some("check"),
+            vec![given("from_node", "check")],
+        );
+        match round_trip(&resume, &BTreeMap::new()) {
+            Command::Resume {
+                run_id, from_node, ..
+            } => {
+                assert_eq!(run_id.as_deref(), Some("r-1"));
+                assert_eq!(from_node.as_deref(), Some("check"));
+            }
+            _ => panic!("not a resume"),
+        }
+    }
+
+    /// The patch has no command, and its line names where it is taken
+    /// instead of calling it the supervisor's.
+    #[test]
+    fn a_patch_action_is_not_labelled_a_supervisors() {
+        let mut patch = action(ActionCode::PatchPlaybook, "r-1", Some("check"), vec![]);
+        patch.reason = "patch the playbook `p`".into();
+        let actions = RunActions {
+            observed_at_ms: 0,
+            status: apb_engine::state::RunStatus::Failed,
+            stop: apb_engine::next_action::StopVerdict::Finished,
+            actions: vec![patch],
+            primary: Some(0),
+            children_truncated: false,
+            run_deadline: None,
+        };
+        let out = lines(&actions);
+        assert_eq!(
+            out,
+            [
+                "next: patch the playbook `p`",
+                "  (MCP playbook_update, or the dashboard's editor)"
+            ]
+        );
     }
 
     #[test]

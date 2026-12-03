@@ -1,7 +1,7 @@
 //! `route_evaluated`: what each outgoing edge of a one-of routing decision,
 //! a dead end or a `max_loops` exit evaluated to, written from the very
 //! evaluation that decided (never a second evaluation). Fan-out decisions
-//! write nothing.
+//! write nothing, except one that held an edge for a failure (`fan_out`).
 
 use std::path::Path;
 
@@ -32,7 +32,7 @@ pub struct RouteCheck {
     /// `unconditional`, `fallback`, or the condition's type.
     pub kind: String,
     /// `matched`, `not_matched`, `exhausted`, `not_reached`,
-    /// `judge_unavailable` or `shadowed`.
+    /// `judge_unavailable`, `shadowed` or `failure_held`.
     pub result: String,
     /// The smallest fact that explains the result: a status, a review
     /// decision, an output field value (scrubbed, then clipped), a judge
@@ -52,7 +52,8 @@ pub struct RouteEvaluated {
     pub execution: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,
-    /// `one_of`, `dead_end` or `loop_exhausted`.
+    /// `one_of`, `dead_end`, `loop_exhausted` or `fan_out` (a fan-out that
+    /// held an edge for a failure).
     pub mode: String,
     pub checks: Vec<RouteCheck>,
     /// The addresses of the edges taken.
@@ -67,6 +68,7 @@ fn result_name(r: CheckResult) -> &'static str {
         CheckResult::NotReached => "not_reached",
         CheckResult::JudgeUnavailable => "judge_unavailable",
         CheckResult::Shadowed => "shadowed",
+        CheckResult::FailureHeld => "failure_held",
     }
 }
 
@@ -155,17 +157,29 @@ fn observed(
     }
 }
 
-fn mode_name(mode: RouteMode) -> Option<&'static str> {
-    match mode {
+/// The record mode of a decision, or `None` when it writes no record: a
+/// fan-out writes one only when it held an edge for a failure, so the held
+/// target reads an observed `failure_held`.
+fn mode_name(evaluation: &RouteEvaluation) -> Option<&'static str> {
+    match evaluation.mode {
         RouteMode::OneOf => Some("one_of"),
         RouteMode::DeadEnd => Some("dead_end"),
+        RouteMode::FanOut
+            if evaluation
+                .checks
+                .iter()
+                .any(|c| c.result == CheckResult::FailureHeld) =>
+        {
+            Some("fan_out")
+        }
         RouteMode::FanOut | RouteMode::Suppressed => None,
     }
 }
 
-/// Writes the record of a routing decision `advance_frontier` just made out
-/// of `node`, from the evaluation that decided. A fan-out (or a route a fork
-/// policy suppressed) writes nothing.
+/// Writes the record of a routing decision `advance_frontier` (or the
+/// failure tail of a stop) just made out of `node`, from the evaluation that
+/// decided. A fan-out that held no edge (or a route a fork policy
+/// suppressed) writes nothing.
 pub(crate) fn record_decision(
     log: &EventLog,
     playbook: &Playbook,
@@ -173,7 +187,7 @@ pub(crate) fn record_decision(
     state: &RunState,
     evaluation: &RouteEvaluation,
 ) {
-    let Some(mode) = mode_name(evaluation.mode) else {
+    let Some(mode) = mode_name(evaluation) else {
         return;
     };
     let Some(run_dir) = log.run_dir() else {
@@ -325,6 +339,48 @@ mod tests {
 
     fn results(r: &RouteEvaluated) -> Vec<&str> {
         r.checks.iter().map(|c| c.result.as_str()).collect()
+    }
+
+    /// `s` failed; its unconditional edge into `w` is held, and `j` is an
+    /// explicit join that weighs the failure.
+    const HELD: &str = "schema: 2\nid: g\nname: g\nversion: 1.0.0\nnodes:\n  - { id: start, type: start }\n  - { id: s, type: prompt, prompt: s }\n  - { id: o, type: prompt, prompt: o }\n  - { id: w, type: prompt, prompt: w }\n  - { id: j, type: prompt, prompt: j }\n  - { id: z, type: finish, outcome: success }\nedges:\n  - { from: start, to: s }\n  - { from: start, to: o }\n  - { from: s, to: w }\n  - { from: s, to: j }\n  - { from: o, to: j, join: all }\n  - { from: w, to: z }\n  - { from: j, to: z }\n";
+
+    fn failed() -> RunState {
+        let mut s = RunState::default();
+        s.nodes.insert("s".into(), crate::state::NodeStatus::Failed);
+        s.finished_counts.insert("s".into(), 1);
+        s
+    }
+
+    #[test]
+    fn a_held_edge_is_recorded_failure_held() {
+        let pb = Playbook::from_yaml(&HELD.replace("  - { from: s, to: j }\n", "")).unwrap();
+        let r = recorded(&pb, &failed());
+        assert_eq!(r.mode, "dead_end");
+        assert_eq!(results(&r), ["failure_held"]);
+        assert_eq!(r.checks[0].observed, None);
+        assert!(r.chosen.is_empty());
+    }
+
+    #[test]
+    fn a_partial_fan_out_with_a_held_edge_is_recorded() {
+        let pb = Playbook::from_yaml(HELD).unwrap();
+        let r = recorded(&pb, &failed());
+        assert_eq!(r.mode, "fan_out");
+        assert_eq!(results(&r), ["failure_held", "matched"]);
+        assert_eq!(r.chosen, ["e:s>j#1"]);
+        // A fan-out that held nothing still writes no record.
+        let root = tempfile::tempdir().unwrap();
+        let run = root.path().join(".apb/runs/r1");
+        std::fs::create_dir_all(&run).unwrap();
+        let log = EventLog::create(&run).unwrap();
+        let mut ok = failed();
+        ok.nodes
+            .insert("s".into(), crate::state::NodeStatus::Succeeded);
+        let evaluation = evaluate_live_route(&pb, "s", &ok);
+        assert_eq!(evaluation.mode, RouteMode::FanOut);
+        record_decision(&log, &pb, "s", &ok, &evaluation);
+        assert!(super::super::read(&run).is_empty());
     }
 
     #[test]

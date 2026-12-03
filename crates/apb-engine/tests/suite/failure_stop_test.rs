@@ -1,7 +1,7 @@
 //! `defaults.on_failure` (spec 2026-07-26): what a node that fails with no
-//! outgoing edge to take does. `stop` ends the run as failed with the node's
-//! own words as the reason; a node id routes the failure there as an edge
-//! would have.
+//! outgoing edge to take does. `stop`, and `route` (the default) alike, end
+//! the run as failed with the node's own words as the reason; a node id
+//! routes the failure there as an edge would have.
 //!
 //! The point of the policy is to let a playbook delete the pile of
 //! `node_status: failure` edges into a negative finish node, so these tests
@@ -63,8 +63,8 @@ fn run_error(events: &[Event]) -> Option<(Option<String>, String)> {
 const MESSAGE: &str = "implementation could not be completed: 3 failing tests";
 
 /// The shape the policy exists for: one success edge onward and nothing that
-/// takes a failure. Under `route` this is an engine error; under `stop` it is
-/// a declared end of the run.
+/// takes a failure. Under `stop`, and under `route` (the default) as well, the
+/// run ends at the node with its own output as the reason.
 const STOP_PB: &str = r#"schema: 2
 id: stopflow
 name: Stop flow
@@ -101,8 +101,8 @@ edges:
   - { from: work, to: aborted, condition: { type: node_status, node: work, equals: failure } }
 "#;
 
-/// `STOP_PB` without the policy line: the default must still be today's
-/// behavior, verbatim.
+/// `STOP_PB` without the policy line: the default `route` stops the same
+/// way.
 const DEFAULT_PB: &str = r#"schema: 2
 id: defaultflow
 name: Default flow
@@ -231,7 +231,7 @@ fn an_explicit_failure_edge_wins_over_the_policy() {
 }
 
 #[test]
-fn without_the_policy_an_unhandled_failure_is_still_an_engine_error() {
+fn without_the_policy_a_failure_stops_with_its_output() {
     let dir = tempfile::tempdir().unwrap();
     seed(dir.path(), "defaultflow", DEFAULT_PB);
     let prog = failing_agent(dir.path(), MESSAGE);
@@ -245,11 +245,12 @@ fn without_the_policy_an_unhandled_failure_is_still_an_engine_error() {
     assert_eq!(res.outcome, RunStatus::Failed);
 
     let events = read_all(&run_dir_of(dir.path(), &res.run_id)).unwrap();
-    let (_, reason) =
+    let (node, reason) =
         run_error(&events).unwrap_or_else(|| panic!("expected a RunError, got {events:?}"));
-    assert!(
-        reason.contains("no outgoing edge"),
-        "the default policy must keep today's reason verbatim, got: {reason}"
+    assert_eq!(node.as_deref(), Some("work"));
+    assert_eq!(
+        reason, MESSAGE,
+        "the default policy stops with the node's first output line"
     );
 }
 
@@ -390,7 +391,7 @@ fn a_node_policy_does_not_route_the_handler_to_itself() {
     drop(_env);
 
     // `work` fails and routes to `handler`, which fails too and has nowhere
-    // left to go: that is the ordinary unhandled-failure error, not a loop.
+    // left to go: the run stops at the handler, not in a loop.
     assert_eq!(res.outcome, RunStatus::Failed);
     let events = read_all(&run_dir_of(dir.path(), &res.run_id)).unwrap();
     let handler_runs = events
@@ -403,9 +404,10 @@ fn a_node_policy_does_not_route_the_handler_to_itself() {
         handler_runs, 1,
         "the handler must run once, not in a circle"
     );
-    let (_, reason) =
+    let (node, reason) =
         run_error(&events).unwrap_or_else(|| panic!("expected a RunError, got {events:?}"));
-    assert!(reason.contains("no outgoing edge"), "got: {reason}");
+    assert_eq!(node.as_deref(), Some("handler"));
+    assert_eq!(reason, MESSAGE, "the handler's own output is the reason");
 }
 
 /// The policy route is journaled as the traversal it is (Task 4, Task 1
@@ -448,5 +450,159 @@ fn the_policy_route_is_journaled_as_a_traversal() {
         routes,
         vec![("work".to_string(), "aborted".to_string())],
         "the on_failure route must be journaled exactly once: {events:?}"
+    );
+}
+
+/// Seeds `yaml` as playbook `id` with `scripts` beside it.
+fn seed_scripts(root: &Path, id: &str, yaml: &str, scripts: &[(&str, &str)]) {
+    seed(root, id, yaml);
+    let dir = root
+        .join(".apb/playbooks")
+        .join(id)
+        .join("1.0.0")
+        .join("scripts");
+    fs::create_dir_all(&dir).unwrap();
+    for (name, body) in scripts {
+        fs::write(dir.join(name), body).unwrap();
+    }
+}
+
+fn node_statuses(events: &[Event], node: &str) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::NodeFinished {
+                node: n, status, ..
+            } if n == node => Some(status.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn started(events: &[Event], node: &str) -> bool {
+    events
+        .iter()
+        .any(|e| matches!(&e.payload, EventPayload::NodeStarted { node: n, .. } if n == node))
+}
+
+/// A gate with one unconditional edge to a writer; its failure goes to the
+/// named handler.
+const HELD_HANDLER_PB: &str = r#"schema: 2
+id: heldhandler
+name: Held handler
+version: 1.0.0
+defaults:
+  on_failure: rescue
+nodes:
+  - { id: start, type: start }
+  - { id: check, type: script, script: "scripts/fail.sh", runner: sh }
+  - { id: write, type: script, script: "scripts/ok.sh", runner: sh }
+  - { id: rescue, type: script, script: "scripts/ok.sh", runner: sh }
+  - { id: done, type: finish, outcome: success }
+  - { id: lost, type: finish, outcome: failure }
+edges:
+  - { from: start, to: check }
+  - { from: check, to: write }
+  - { from: write, to: done }
+  - { from: rescue, to: lost }
+"#;
+
+const FAIL_SH: &str = "echo 'gate refused: nothing to check'\nexit 1\n";
+
+#[test]
+fn a_named_handler_receives_a_held_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_scripts(
+        dir.path(),
+        "heldhandler",
+        HELD_HANDLER_PB,
+        &[("fail.sh", FAIL_SH), ("ok.sh", "echo ok\n")],
+    );
+    let res = run(dir.path(), "heldhandler", None, RunOptions::default()).unwrap();
+    let events = read_all(&run_dir_of(dir.path(), &res.run_id)).unwrap();
+    assert!(
+        events.iter().any(|e| matches!(&e.payload,
+            EventPayload::EdgeTraversed { from, to, via_policy: true, .. }
+                if from == "check" && to == "rescue")),
+        "a policy hop to the handler: {events:?}"
+    );
+    assert_eq!(node_statuses(&events, "rescue"), ["succeeded"]);
+    assert!(!started(&events, "write"), "the held target never starts");
+    assert_eq!(res.outcome, RunStatus::Failed);
+}
+
+/// Two script branches: `a` fails after a moment, `b` succeeds at once and
+/// queues the condition node `b2` (not batchable) behind the batch.
+const BATCH_PB: &str = r#"schema: 2
+id: batchstop
+name: Batch stop
+version: 1.0.0
+nodes:
+  - { id: start, type: start }
+  - { id: a, type: script, script: "scripts/slowfail.sh", runner: sh }
+  - { id: a2, type: script, script: "scripts/ok.sh", runner: sh }
+  - { id: b, type: script, script: "scripts/ok.sh", runner: sh }
+  - { id: b2, type: condition }
+  - { id: done, type: finish, outcome: success }
+edges:
+  - { from: start, to: a }
+  - { from: start, to: b }
+  - { from: a, to: a2 }
+  - { from: b, to: b2 }
+  - { from: a2, to: done }
+  - { from: b2, to: done }
+"#;
+
+#[test]
+fn a_default_policy_failure_in_a_batch_stops_the_queued_branches() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_scripts(
+        dir.path(),
+        "batchstop",
+        BATCH_PB,
+        &[
+            ("slowfail.sh", "sleep 1\necho 'a refused'\nexit 1\n"),
+            ("ok.sh", "echo ok\n"),
+        ],
+    );
+    let res = run(dir.path(), "batchstop", None, RunOptions::default()).unwrap();
+    assert_eq!(res.outcome, RunStatus::Failed);
+    let events = read_all(&run_dir_of(dir.path(), &res.run_id)).unwrap();
+    let (node, reason) = run_error(&events).expect("a run error");
+    assert_eq!(node.as_deref(), Some("a"));
+    assert_eq!(reason, "a refused");
+    assert_eq!(node_statuses(&events, "b2"), ["cancelled"], "{events:?}");
+    assert!(!started(&events, "a2"));
+    assert!(
+        node_statuses(&events, "done").is_empty(),
+        "never reaches a finish"
+    );
+    common::assert_paired_cancelled_shape(&events, "the default policy's frontier cancel");
+}
+
+#[test]
+fn a_succeeded_node_without_an_edge_keeps_its_dead_end_reason() {
+    let yaml = r#"schema: 2
+id: deadend
+name: Dead end
+version: 1.0.0
+nodes:
+  - { id: start, type: start }
+  - { id: work, type: script, script: "scripts/ok.sh", runner: sh }
+  - { id: done, type: finish, outcome: success }
+edges:
+  - { from: start, to: work }
+  - { from: work, to: done, condition: { type: node_status, node: work, equals: failure } }
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    seed_scripts(dir.path(), "deadend", yaml, &[("ok.sh", "echo ok\n")]);
+    let res = run(dir.path(), "deadend", None, RunOptions::default()).unwrap();
+    assert_eq!(res.outcome, RunStatus::Failed);
+    let events = read_all(&run_dir_of(dir.path(), &res.run_id)).unwrap();
+    let (node, reason) = run_error(&events).expect("a run error");
+    assert_eq!(node.as_deref(), Some("work"));
+    assert_eq!(
+        reason,
+        "no edge can be taken from `work`: status `succeeded`"
     );
 }

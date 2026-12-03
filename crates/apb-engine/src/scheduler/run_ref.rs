@@ -7,7 +7,7 @@ use apb_core::profile_store::PlaybookOrigin;
 use apb_core::registry::is_safe_segment;
 
 use crate::error::EngineError;
-use crate::event::{EventPayload, read_all};
+use crate::event::{Event, EventPayload, read_all};
 
 /// The directory of run `run_id` under `root`, checked before anything in
 /// it is read: an id that is not one safe path segment, or a run that does
@@ -29,9 +29,18 @@ pub fn run_dir_of(root: &Path, run_id: &str) -> Result<PathBuf, EngineError> {
 pub fn run_playbook_ref(root: &Path, run_id: &str) -> Result<(String, String), EngineError> {
     let run_dir = run_dir_of(root, run_id)?;
     let events = read_all(&run_dir)?;
+    playbook_ref_of(&events)
+        .ok_or_else(|| EngineError::NotFound(format!("run `{run_id}` has no RunStarted event")))
+}
+
+/// The fold behind [`run_playbook_ref`] over a journal already read: the
+/// playbook id of `run_started` and the active version, the latest
+/// `run_migrated` target or else `run_started`'s version. `None` without a
+/// `run_started`.
+pub fn playbook_ref_of(events: &[Event]) -> Option<(String, String)> {
     let mut id: Option<String> = None;
     let mut version: Option<String> = None;
-    for event in &events {
+    for event in events {
         match &event.payload {
             EventPayload::RunStarted {
                 playbook,
@@ -47,12 +56,7 @@ pub fn run_playbook_ref(root: &Path, run_id: &str) -> Result<(String, String), E
             _ => {}
         }
     }
-    match (id, version) {
-        (Some(id), Some(version)) => Ok((id, version)),
-        _ => Err(EngineError::NotFound(format!(
-            "run `{run_id}` has no RunStarted event"
-        ))),
-    }
+    id.zip(version)
 }
 
 /// The origin (project vs global) a run was started under, from its provenance.

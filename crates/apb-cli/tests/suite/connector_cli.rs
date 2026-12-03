@@ -708,9 +708,10 @@ fn run_of_a_parent_delegating_to_a_connector_binding_child_succeeds() {
         "a parent delegating to an approved connector-binding child should run to completion: \
          stdout={stdout} stderr={stderr}"
     );
-    // The parent's own outcome is not enough: a failed sub-playbook node still
-    // walks its unconditional edge to `finish`, so the run reports success
-    // while the child died. The event log is what proves the child ran.
+    // The parent's own outcome is not enough on its own: the event log is
+    // what proves the child ran (a failed sub-playbook node would stop the
+    // run at that node, since an unconditional edge does not carry a
+    // failure).
     let run_id = stdout
         .split_whitespace()
         .nth(1)

@@ -4228,10 +4228,13 @@ fn execute_node_kind(
             // stable "cancelled" text the agent_task cancel paths already
             // return. Task 9's unified cancelled shape needs both paths to
             // render the same `{{nodes.<id>.output}}`.
-            let output = if r.status == NodeStatus::Cancelled {
-                "cancelled".to_string()
-            } else {
-                r.stdout
+            // A script that failed or timed out says why on stderr as often
+            // as on stdout: its output keeps both, so the reason a run stops
+            // with and the repair object name the script's own words.
+            let output = match r.status {
+                NodeStatus::Cancelled => "cancelled".to_string(),
+                NodeStatus::Failed | NodeStatus::TimedOut => with_stderr(r.stdout, &r.stderr),
+                _ => r.stdout,
             };
             if let Some(reason) = script_contract(node, item, r.status, &output) {
                 return Ok(AttemptOutcome::Finished {
@@ -4258,6 +4261,18 @@ fn execute_node_kind(
         | NodeKind::Playbook { .. }
         | NodeKind::Publish { .. }) => Err(drive_handled_refusal(node_id, kind)),
     }
+}
+
+/// A failed script's output: its stdout, then what it printed to stderr.
+fn with_stderr(stdout: String, stderr: &str) -> String {
+    if stderr.trim().is_empty() {
+        return stdout;
+    }
+    if stdout.trim().is_empty() {
+        return stderr.to_string();
+    }
+    let sep = if stdout.ends_with('\n') { "" } else { "\n" };
+    format!("{stdout}{sep}{stderr}")
 }
 
 /// The declared typed-field contract an output is checked against (spec

@@ -84,6 +84,11 @@ impl Fx {
 
     /// A started run with the test playbook and a live driver.
     fn run(&self, id: &str) -> Run {
+        self.run_flagged(id, false)
+    }
+
+    /// [`Self::run`], started with `external_data` as given.
+    fn run_flagged(&self, id: &str, external_data: bool) -> Run {
         let dir = self.root().join(".apb/runs").join(id);
         let mut log = EventLog::create(&dir).unwrap();
         std::fs::write(dir.join("playbook.yaml"), PLAYBOOK).unwrap();
@@ -91,7 +96,7 @@ impl Fx {
             playbook: "p".into(),
             version: "1.0.0".into(),
             definition: None,
-            external_data: false,
+            external_data,
         })
         .unwrap();
         let run = Run { dir, log };
@@ -791,9 +796,15 @@ fn a_finished_run_offers_its_report_and_each_unknown_send() {
     r.ev(json!({"type": "send_intent_settled", "intent": "si-1", "outcome": "unknown", "source": "timeout"}));
     r.finish("failed");
     let a = fx.observe("sent");
+    // A failed run's repair follows the send nobody knows went out.
     assert_eq!(
         codes(&a),
-        vec![ActionCode::ResolveIntent, ActionCode::ReadReport]
+        vec![
+            ActionCode::ResolveIntent,
+            ActionCode::PatchPlaybook,
+            ActionCode::RerunFromRun,
+            ActionCode::ReadReport
+        ]
     );
     assert_eq!(primary(&a).principals, vec![Principal::Person]);
     // The action prints the one `apb intent resolve` command the run
@@ -1156,4 +1167,221 @@ fn a_keyless_dashboard_is_refused_a_publish_consent_in_the_actions_as_on_the_dec
         post(apb_core::publish::OPTION_SKIP),
         Err(crate::error::EngineError::ChannelRefused { .. })
     ));
+}
+
+// --- the repair of a failed run (failure-gate D6) -----------------------------
+
+impl Run {
+    /// `node` failed and the run stopped there.
+    fn failed_at(&mut self, node: &str) {
+        self.started(node);
+        self.ev(json!({"type": "node_finished", "node": node, "status": "failed", "attempt": 1, "output": "gate refused"}));
+        self.ev(json!({"type": "run_error", "node": node, "reason": "gate refused"}));
+        self.finish("failed");
+    }
+}
+
+fn arg<'a>(a: &'a NextAction, name: &str) -> &'a ActionArg {
+    a.args
+        .iter()
+        .find(|x| x.name == name)
+        .unwrap_or_else(|| panic!("no argument {name} on {a:?}"))
+}
+
+fn given_value(a: &NextAction, name: &str) -> String {
+    match &arg(a, name).value {
+        ArgValue::Given { value } => value.clone(),
+        other => panic!("{name} is not given: {other:?}"),
+    }
+}
+
+fn action_of(a: &RunActions, code: ActionCode) -> &NextAction {
+    a.actions
+        .iter()
+        .find(|x| x.code == code)
+        .unwrap_or_else(|| panic!("no {code:?} in {a:?}"))
+}
+
+#[test]
+fn a_failed_project_run_offers_the_three_repair_actions() {
+    let fx = Fx::new();
+    let mut r = fx.run("rf");
+    r.failed_at("work");
+    let a = fx.observe("rf");
+    assert_eq!(
+        codes(&a),
+        vec![
+            ActionCode::PatchPlaybook,
+            ActionCode::RerunFromRun,
+            ActionCode::ResumeRun,
+            ActionCode::ReadReport
+        ]
+    );
+    assert_eq!(primary(&a).code, ActionCode::PatchPlaybook);
+    let patch = action_of(&a, ActionCode::PatchPlaybook);
+    assert_eq!(given_value(patch, "id"), "p");
+    assert!(matches!(
+        arg(patch, "yaml").value,
+        ArgValue::Supplied { .. }
+    ));
+    assert!(arg(patch, "yaml").required);
+    assert_eq!(patch.principals, vec![Principal::Person, Principal::Host]);
+    assert!(patch.reason.contains("`work`") && patch.reason.contains("playbook_update"));
+    let rerun = action_of(&a, ActionCode::RerunFromRun);
+    assert_eq!(given_value(rerun, "id"), "p");
+    assert_eq!(given_value(rerun, "scope"), "project");
+    assert_eq!(given_value(rerun, "continued_from"), "rf");
+    assert!(!arg(rerun, "params").required);
+    assert_eq!(rerun.principals, vec![Principal::Person, Principal::Host]);
+    let resume = action_of(&a, ActionCode::ResumeRun);
+    assert_eq!(
+        resume.principals,
+        vec![Principal::Person, Principal::Operator, Principal::Host]
+    );
+    assert_eq!(a.stop, StopVerdict::Finished);
+}
+
+#[test]
+fn a_failed_global_run_offers_no_patch() {
+    let fx = Fx::new();
+    let mut r = fx.run("rg");
+    r.ev(json!({"type": "run_provenance", "origin": "global"}));
+    r.failed_at("work");
+    let a = fx.observe("rg");
+    assert_eq!(
+        codes(&a),
+        vec![
+            ActionCode::RerunFromRun,
+            ActionCode::ResumeRun,
+            ActionCode::ReadReport
+        ]
+    );
+    let rerun = action_of(&a, ActionCode::RerunFromRun);
+    assert_eq!(given_value(rerun, "scope"), "global");
+    assert_eq!(given_value(rerun, "continued_from"), "rg");
+}
+
+/// A run that read external data does not steer a playbook change: no
+/// patch, while the rerun and the resume stay.
+#[test]
+fn a_failed_external_data_run_offers_no_patch() {
+    let fx = Fx::new();
+    let mut r = fx.run_flagged("rx", true);
+    r.failed_at("work");
+    let a = fx.observe("rx");
+    assert_eq!(
+        codes(&a),
+        vec![
+            ActionCode::RerunFromRun,
+            ActionCode::ResumeRun,
+            ActionCode::ReadReport
+        ]
+    );
+    assert_eq!(primary(&a).code, ActionCode::RerunFromRun);
+    assert_eq!(
+        given_value(action_of(&a, ActionCode::ResumeRun), "from_node"),
+        "work"
+    );
+}
+
+/// A journal that does not read whole leaves the scope unknown: no patch,
+/// and no rerun that would have to assume a scope.
+#[test]
+fn a_failed_run_of_an_unknown_scope_offers_only_the_resume() {
+    let fx = Fx::new();
+    let mut r = fx.run("ru");
+    r.failed_at("work");
+    let journal = r.dir.join("events.jsonl");
+    let mut raw = std::fs::read_to_string(&journal).unwrap();
+    raw.push_str("{\"seq\": 99, \"type\": \"node_sta");
+    std::fs::write(&journal, raw).unwrap();
+    assert_eq!(
+        codes(&fx.observe("ru")),
+        vec![ActionCode::ResumeRun, ActionCode::ReadReport]
+    );
+}
+
+#[test]
+fn a_goal_failure_offers_no_resume() {
+    let fx = Fx::new();
+    let mut r = fx.run("goal");
+    r.ev(json!({"type": "run_error", "reason": "goal not met"}));
+    r.finish("failed");
+    assert_eq!(
+        codes(&fx.observe("goal")),
+        vec![
+            ActionCode::PatchPlaybook,
+            ActionCode::RerunFromRun,
+            ActionCode::ReadReport
+        ]
+    );
+}
+
+#[test]
+fn the_resume_action_names_the_failed_node() {
+    let fx = Fx::new();
+    let mut r = fx.run("rn");
+    r.failed_at("work");
+    let a = fx.observe("rn");
+    let resume = action_of(&a, ActionCode::ResumeRun);
+    assert_eq!(given_value(resume, "from_node"), "work");
+    assert_eq!(resume.target.node.as_deref(), Some("work"));
+    assert!(resume.reason.contains("re-run `work`"), "{}", resume.reason);
+}
+
+#[test]
+fn an_open_send_comes_before_the_repair_actions() {
+    let fx = Fx::new();
+    let mut r = fx.run("rs");
+    r.ev(
+        json!({"type": "send_intent_recorded", "intent": "si-1", "nonce": "n", "node": "work",
+        "connector": "chat", "function": "send", "account": "main", "mode": "key", "label": "hello",
+        "deadline_ms": 1}),
+    );
+    r.ev(json!({"type": "send_intent_settled", "intent": "si-1", "outcome": "unknown", "source": "timeout"}));
+    r.failed_at("work");
+    let a = fx.observe("rs");
+    assert_eq!(
+        codes(&a),
+        vec![
+            ActionCode::ResolveIntent,
+            ActionCode::PatchPlaybook,
+            ActionCode::RerunFromRun,
+            ActionCode::ResumeRun,
+            ActionCode::ReadReport
+        ]
+    );
+    assert_eq!(primary(&a).code, ActionCode::ResolveIntent);
+}
+
+#[test]
+fn a_succeeded_run_offers_no_repair_action() {
+    let fx = Fx::new();
+    let mut r = fx.run("ok");
+    r.finish("succeeded");
+    assert_eq!(codes(&fx.observe("ok")), vec![ActionCode::ReadReport]);
+}
+
+#[test]
+fn the_repair_commands_render() {
+    let fx = Fx::new();
+    let mut r = fx.run("rc");
+    r.ev(json!({"type": "run_provenance", "origin": "global"}));
+    r.failed_at("work");
+    let a = fx.observe("rc");
+    let none = std::collections::BTreeMap::new();
+    let rerun = command::render(action_of(&a, ActionCode::RerunFromRun), &none).unwrap();
+    assert!(rerun.runnable);
+    assert_eq!(
+        rerun.argv,
+        ["apb", "run", "--scope=global", "--continued-from=rc", "p"]
+    );
+    let resume = command::render(action_of(&a, ActionCode::ResumeRun), &none).unwrap();
+    assert_eq!(resume.argv, ["apb", "resume", "--from-node=work", "rc"]);
+    // The patch has no command: MCP playbook_update or the dashboard.
+    let fx = Fx::new();
+    let mut r = fx.run("rp");
+    r.failed_at("work");
+    let a = fx.observe("rp");
+    assert!(command::render(action_of(&a, ActionCode::PatchPlaybook), &none).is_none());
 }

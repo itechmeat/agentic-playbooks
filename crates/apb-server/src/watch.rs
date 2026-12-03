@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use notify::event::{AccessKind, AccessMode, EventKind};
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, Event, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::broadcast;
 
 /// The three `.apb` subdirectories whose changes the dashboard reacts to.
@@ -12,6 +12,19 @@ const WATCHED_SUBDIRS: [&str; 3] = ["playbooks", "profiles", "runs"];
 /// How often the global watcher re-scans the project registry to pick up
 /// projects (and their `.apb/runs`) that appeared after startup.
 const RESCAN_INTERVAL: Duration = Duration::from_secs(5);
+
+const RUNS_CHANGED: &str = r#"{"type":"runs_changed"}"#;
+const PLAYBOOKS_CHANGED: &str = r#"{"type":"playbooks_changed"}"#;
+
+/// The backend settings of both watchers: notify's default event kinds
+/// without opens. The dashboard's own reads open files in the watched
+/// stores, and a recursive watch opens every directory it registers; with
+/// the opens filtered by the backend (in the kernel's mask on inotify) none
+/// of them is queued, so they can neither reach [`is_change`] nor overflow
+/// the queue into a rescan. A close after a write still arrives.
+fn watcher_config() -> Config {
+    Config::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE)
+}
 
 /// Classifies a filesystem event into the change message the frontend listens
 /// for. Changes under `.apb/runs` are run updates; everything else is a
@@ -27,17 +40,19 @@ fn change_message(event: &Event) -> &'static str {
         comps.windows(2).any(|w| w[0] == ".apb" && w[1] == "runs")
     });
     if is_run {
-        r#"{"type":"runs_changed"}"#
+        RUNS_CHANGED
     } else {
-        r#"{"type":"playbooks_changed"}"#
+        PLAYBOOKS_CHANGED
     }
 }
 
-/// Whether an event may have changed what the dashboard shows. notify also
-/// reports opens and read-closes (`Access`), and the dashboard's own GETs
-/// cause those: broadcasting them made every open list or playbook view
-/// reload, read again and reload again, twice a second, forever. A write that
-/// closes (`Access(Close(Write))`) still counts.
+/// Whether an event may have changed what the dashboard shows. The event
+/// mask of [`watcher_config`] keeps opens and read-closes away, but an
+/// access the backend cannot classify (`Access(Read)`, `Access(Any)`, a
+/// close of an unknown mode) still passes it, and the dashboard's own GETs
+/// cause such events: broadcasting them made every open list or playbook
+/// view reload, read again and reload again, twice a second, forever. A
+/// write that closes (`Access(Close(Write))`) still counts.
 ///
 /// A playbook's pointer lock is no change either: reading the history of
 /// `current` takes it, so its file comes and goes on every such read, and
@@ -58,20 +73,49 @@ fn is_change(event: &Event) -> bool {
     }
 }
 
+/// The messages a project watcher sends for an event. A rescan says the
+/// backend lost events without saying which (an inotify queue overflow,
+/// FSEvents dropping events, often reported at an ancestor of every watch
+/// or with no path at all), so it sends every message, and every open view
+/// reloads.
+fn project_messages(event: &Event) -> Vec<&'static str> {
+    if event.need_rescan() {
+        vec![RUNS_CHANGED, PLAYBOOKS_CHANGED]
+    } else if is_change(event) {
+        vec![change_message(event)]
+    } else {
+        Vec::new()
+    }
+}
+
+/// The messages the global watcher sends for an event: every message for a
+/// rescan, as in [`project_messages`], else the one [`global_message`]
+/// picks.
+fn global_messages(event: &Event, cfg: Option<&Path>) -> Vec<&'static str> {
+    if event.need_rescan() {
+        vec![RUNS_CHANGED, PLAYBOOKS_CHANGED, CONFIG_CHANGED]
+    } else if is_change(event) {
+        global_message(event, cfg).into_iter().collect()
+    } else {
+        Vec::new()
+    }
+}
+
 /// Project-scoped watcher over a single `<root>/.apb` (test harness / pinned
 /// root). Kept for the single-project test server.
 pub fn spawn_watcher(
     root: PathBuf,
     tx: broadcast::Sender<String>,
 ) -> notify::Result<RecommendedWatcher> {
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-        if let Ok(event) = res
-            && is_change(&event)
-        {
-            // Ignore the send error: no subscribers means nothing to send.
-            let _ = tx.send(change_message(&event).to_string());
+    let handler = move |res: notify::Result<Event>| {
+        if let Ok(event) = res {
+            for msg in project_messages(&event) {
+                // Ignore the send error: no subscribers means nothing to send.
+                let _ = tx.send(msg.to_string());
+            }
         }
-    })?;
+    };
+    let mut watcher = RecommendedWatcher::new(handler, watcher_config())?;
     for sub in WATCHED_SUBDIRS {
         let p = root.join(".apb").join(sub);
         if p.is_dir() {
@@ -123,10 +167,13 @@ fn config_message(event: &Event, cfg: &Path) -> Option<&'static str> {
 
 /// The message for an event seen by the global watcher: a config message
 /// for a path under the global config dir `cfg` (unless it lies in a
-/// project kept there), a project change message otherwise. The watch backend may report the resolved path rather than the
-/// spelling that was watched (macOS FSEvents reports `/private/var/...` for a
-/// watch on `/var/...`, and a config dir reached through a symlink resolves
-/// the same way), so both spellings of `cfg` count as the config dir.
+/// project kept there), a project change message otherwise. notify reports
+/// each event under the spelling its watch was registered with (notify 8's
+/// FSEvents backend reported the resolved path instead, `/private/var/...`
+/// for a watch on `/var/...`), and the watches come from the config dir and
+/// from the project registry, which may spell one directory differently
+/// (through a symlink, or `/var` and `/private/var` on macOS), so both
+/// spellings of `cfg` count as the config dir.
 fn global_message(event: &Event, cfg: Option<&Path>) -> Option<&'static str> {
     let Some(cfg) = cfg else {
         return Some(change_message(event));
@@ -180,14 +227,14 @@ impl Drop for GlobalWatcher {
 pub fn spawn_global_watcher(tx: broadcast::Sender<String>) -> notify::Result<GlobalWatcher> {
     let cfg = apb_core::config::config_dir();
     let cfg_for_events = cfg.clone();
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-        if let Ok(event) = res
-            && is_change(&event)
-            && let Some(msg) = global_message(&event, cfg_for_events.as_deref())
-        {
-            let _ = tx.send(msg.to_string());
+    let handler = move |res: notify::Result<Event>| {
+        if let Ok(event) = res {
+            for msg in global_messages(&event, cfg_for_events.as_deref()) {
+                let _ = tx.send(msg.to_string());
+            }
         }
-    })?;
+    };
+    let mut watcher = RecommendedWatcher::new(handler, watcher_config())?;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_thread = stop.clone();
     std::thread::spawn(move || {
@@ -244,15 +291,66 @@ pub fn spawn_global_watcher(tx: broadcast::Sender<String>) -> notify::Result<Glo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::{CreateKind, EventKind};
+    use notify::event::{CreateKind, DataChange, EventKind, Flag, ModifyKind};
 
     fn event(path: PathBuf) -> Event {
         Event::new(EventKind::Create(CreateKind::File)).add_path(path)
     }
 
-    /// A config dir reached through a symlink: the backend reports the
-    /// resolved path, which must still read as a config change. This is what
-    /// macOS does for every temp dir (`/var` -> `/private/var`).
+    /// The backend drops opens and read-closes before they are queued; a
+    /// close after a write, every core change and a rescan (`Other`) still
+    /// arrive.
+    #[test]
+    fn the_backend_mask_drops_opens_and_read_closes_only() {
+        let mask = watcher_config().event_kinds();
+        for kind in [
+            EventKind::Access(AccessKind::Open(AccessMode::Any)),
+            EventKind::Access(AccessKind::Close(AccessMode::Read)),
+        ] {
+            assert!(!mask.matches(&kind), "{kind:?}");
+        }
+        for kind in [
+            EventKind::Access(AccessKind::Close(AccessMode::Write)),
+            EventKind::Create(CreateKind::File),
+            EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            EventKind::Remove(notify::event::RemoveKind::File),
+            EventKind::Other,
+        ] {
+            assert!(mask.matches(&kind), "{kind:?}");
+        }
+    }
+
+    /// A rescan names no change, or only a path that holds none (FSEvents
+    /// reports it at an ancestor of every watch, inotify with no path): it
+    /// sends every message, where classifying its path sent one or none.
+    #[test]
+    fn a_rescan_sends_every_message() {
+        let cfg = tempfile::tempdir().unwrap();
+        let cfg = cfg.path();
+        let at = |p: &Path| {
+            Event::new(EventKind::Other)
+                .set_flag(Flag::Rescan)
+                .add_path(p.into())
+        };
+        let bare = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+
+        assert_eq!(global_message(&at(cfg), Some(cfg)), None);
+        for rescan in [at(cfg), at(Path::new("/")), bare.clone()] {
+            assert_eq!(
+                global_messages(&rescan, Some(cfg)),
+                [RUNS_CHANGED, PLAYBOOKS_CHANGED, CONFIG_CHANGED]
+            );
+        }
+        assert_eq!(project_messages(&bare), [RUNS_CHANGED, PLAYBOOKS_CHANGED]);
+        assert_eq!(
+            project_messages(&event(PathBuf::from("/p/.apb/runs/r/events.jsonl"))),
+            [RUNS_CHANGED]
+        );
+    }
+
+    /// A config dir reached through a symlink: an event path in the resolved
+    /// spelling must still read as a config change. macOS reaches every temp
+    /// dir that way (`/var` -> `/private/var`).
     #[cfg(unix)]
     #[test]
     fn a_resolved_event_path_under_a_symlinked_config_dir_is_a_config_change() {
@@ -281,14 +379,11 @@ mod tests {
         let cfg = tempfile::tempdir().unwrap();
         let cfg = cfg.path();
         let run = event(cfg.join("demo/.apb/runs/r1/events.jsonl"));
-        assert_eq!(
-            global_message(&run, Some(cfg)),
-            Some(r#"{"type":"runs_changed"}"#)
-        );
+        assert_eq!(global_message(&run, Some(cfg)), Some(RUNS_CHANGED));
         let playbook = event(cfg.join("demo/.apb/playbooks/demo-report/current"));
         assert_eq!(
             global_message(&playbook, Some(cfg)),
-            Some(r#"{"type":"playbooks_changed"}"#)
+            Some(PLAYBOOKS_CHANGED)
         );
         // The store's own files stay as they were.
         assert_eq!(

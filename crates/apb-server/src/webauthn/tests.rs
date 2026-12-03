@@ -568,3 +568,57 @@ fn cose_helpers_produce_verifiable_keys() {
     assert_eq!(canonical, cose);
     assert_eq!(alg, ALG_EDDSA);
 }
+
+/// EdDSA verification is strict: a valid signature verifies, and a flipped
+/// bit, a short signature, a malleated `s + l` and a forgery under a
+/// small-order key are refused. The forgery (the identity key, `R` the
+/// identity, `s = 0`) passes the cofactorless check for any message, so
+/// only the strict check keeps it out.
+#[test]
+fn eddsa_verification_is_strict() {
+    use ed25519_dalek::{Signer, Verifier};
+    let message = b"authenticatorData || SHA-256(clientDataJSON)";
+    let cose = cose_eddsa(eddsa_public());
+    let good = eddsa_signing_key().sign(message).to_bytes();
+    verify_signature(&cose, message, &good).expect("a valid signature verifies");
+    let refused = |cose: &[u8], signature: &[u8]| {
+        matches!(
+            verify_signature(cose, message, signature),
+            Err(WebAuthnError::BadSignature)
+        )
+    };
+
+    let mut flipped = good;
+    flipped[0] ^= 0x01;
+    assert!(refused(&cose, &flipped), "a flipped bit of R");
+    assert!(refused(&cose, &good[..63]), "a signature one byte short");
+
+    // s + l, little-endian: the same signature with a scalar out of range.
+    const GROUP_ORDER: [u8; 32] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde,
+        0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+    ];
+    let mut malleated = good;
+    let mut carry = 0u16;
+    for (s, l) in malleated[32..].iter_mut().zip(GROUP_ORDER) {
+        let sum = u16::from(*s) + u16::from(l) + carry;
+        *s = sum as u8;
+        carry = sum >> 8;
+    }
+    assert!(refused(&cose, &malleated), "a malleated s");
+
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let mut forged = [0u8; 64];
+    forged[0] = 1;
+    let weak = ed25519_dalek::VerifyingKey::from_bytes(&identity).expect("the identity decodes");
+    assert!(
+        weak.verify(message, &ed25519_dalek::Signature::from_bytes(&forged))
+            .is_ok(),
+        "the forgery passes the cofactorless check"
+    );
+    assert!(
+        refused(&cose_eddsa(identity), &forged),
+        "a forgery under a small-order key"
+    );
+}

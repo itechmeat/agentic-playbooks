@@ -3636,11 +3636,12 @@ defaults:
 
 The value is one of three things:
 
-- `route` (the default, and what every playbook written before this did): a
-  node that ends `failed` or `timed_out` with no edge to take that failure is
-  an engine error. The run ends failed, and the reason says an edge is missing.
-- `stop`: the same situation ends the run as failed on purpose, and the reason
-  is the failing node's own output.
+- `route` (the default): a node that ends `failed` or `timed_out` with no edge
+  to take that failure ends the run failed at that node, with the node's own
+  output as the reason, also when other branches are still queued (they are
+  journaled cancelled). Since apb 1.1 it stops exactly like `stop`; before, it
+  was an engine error, and a parallel branch could outlive the failure.
+- `stop`: the same, declared on purpose.
 - a node id: the failure goes to that node, exactly as an edge into it would
   have. This is what keeps a negative `finish` node that composes a written
   failure answer working while every edge into it is deleted.
@@ -3648,25 +3649,72 @@ The value is one of three things:
 Anything that is not `route` or `stop` is read as a node id, so a misspelled
 reserved word surfaces as validator V35 (`on_failure` names an unknown node)
 instead of being silently ignored. The policy never applies to the target
-itself: a failure of the handler has nowhere further to go and stays an engine
-error rather than routing in a circle.
+itself: a failure of the handler has nowhere further to go and ends the run at
+the handler rather than routing in a circle.
 
 An explicit edge always wins over the policy, so the branches that actually
 handle something (a review that routes into a fix, a check that routes into a
 retry) stay exactly as they are. Only the edges that led nowhere but the end of
 the run disappear.
 
-An unconditional edge (no `condition`, not a `fallback`) is taken whatever the
-node's status, so it moves the run past a failure without handling it. A run
-that reaches a `finish outcome: success` node carrying such a failure ends
-**failed**, with a run error naming the node: a delegated `type: playbook`
-child that failed, followed by one arrow onward, must not read as success. A
-failure counts as handled when, after it, the run takes a conditional or
-`fallback` edge out of the failed node, the `on_failure` route, an edge into
-an explicit `join` (which weighs the delivered failure), or any conditional
-edge that reads the failed node (for example `build -> check`, then `check ->
-fix` on `node_status: build equals failure`). Only the node's latest result
-counts, so a retry or a loop that later succeeds leaves nothing behind.
+### An unconditional edge does not carry a failure
+
+Since apb 1.1 an unconditional edge (no `condition`, not a `fallback`) out of
+a node whose latest execution ended `failed` or `timed_out` is not taken,
+unless its target weighs the failure:
+
+- the target is an explicit join (two or more incoming edges, one of which
+  declares `join`), whose verdict weighs a delivered failure; or
+- an edge out of the target has a condition that reads the failed node
+  (`node_status`, `output_match`, `output_field` or `no_new_items` naming it),
+  as in `build -> check`, then `check -> fix` on `node_status: build equals
+  failure`.
+
+The routing then falls through as always: the conditional edges in
+declaration order, then the first available `fallback`, then the policy
+above. So a `script` gate drawn before a step that writes stops the run when
+it fails, instead of letting the writer run on its failed input. The run's
+graph shows the held edge as not taken, and "why it did not run" reports
+`failure_held` for its target.
+
+Two shapes go on after a failure on purpose, and both validate:
+
+```yaml
+# go on whatever the status
+- { from: check, to: write, condition: { type: node_status, node: check, equals: success } }
+- { from: check, to: write, condition: { type: node_status, node: check, equals: failure } }
+# or: go on, and on a failure go elsewhere
+- { from: check, to: write }
+- { from: check, to: report_failure, fallback: true }
+```
+
+`failure` covers `timed_out` too. Validator warning **V350** points at a
+`script` node whose failure now stops the run where an older apb carried it
+on: every outgoing edge is unconditional, one of them leads to a node that is
+not a `finish` and does not weigh the failure, and `defaults.on_failure` is
+`route`. Its message names the ways out: `defaults.on_failure: stop` to keep
+the stop, a `fallback` edge, a `node_status: failure` edge or a handler to
+route the failure, or the pair of `node_status` edges to go on whatever the
+script prints. The same holds for every node kind whose failure an author
+declares: a list node with `on_needs_look: fail` or a `stop_when` early stop,
+a wait that times out, a child playbook that ends failed. An explicit join
+takes a failure delivered into it and runs; when the join then fails itself,
+its own unconditional edges hold that failure like any node's, so the run
+stops at the join instead of running the step after it.
+
+A run in which this apb held such an edge carries the run guard
+`failure_held`, written right after the failed node's `node_finished`, so an
+apb older than 1.1 refuses to continue the run (it would take the held edge)
+and can still read and stop it.
+
+A journal an older apb wrote keeps its decisions: a failure it carried along
+an unconditional edge resumes as journaled, and a run that reaches a `finish
+outcome: success` carrying such a failure still ends **failed**, with a run
+error naming the node. A failure counts as handled when, after it, the run
+takes a conditional or `fallback` edge out of the failed node, the
+`on_failure` route, an edge into an explicit `join`, or any conditional edge
+that reads the failed node. Only the node's latest result counts, so a retry or
+a loop that later succeeds leaves nothing behind.
 
 The web canvas marks a node whose failure the policy handles with `stop on
 failure` or `on failure: <node>`, so the branch that is no longer drawn is
@@ -3681,6 +3729,45 @@ run either way.
 One thing to know before choosing `stop`: a `finish` node with a `prompt` is
 what composes a written closing answer for a failed run. Where that answer
 matters, point the policy at that node rather than stopping.
+
+## Repairing a failed run
+
+When a run you drive ends failed, repairing it is your job. `run_wait`,
+`run_status` and `run_report` of a failed run return a `repair` object:
+
+- `node` and `status`: the node the run failed at and how (`failed`,
+  `timed_out`); both null when the run failed its goal check or could not go
+  on, with no failed node named;
+- `output` and `output_clipped`: the last 4096 bytes of that node's output;
+- `fed_by`: the steps whose output the node received last;
+- `playbook_id`, `playbook_version` and `scope`: the definition the run
+  executed (the version a patch migrated it to included);
+- `params`: the run's params, sensitive values redacted;
+- `patchable` and, when it is false, `why_not`: a project playbook can be
+  patched; a global one cannot be updated by this apb version, a playbook
+  that ships with apb (id `apb-...`) is reported as an apb defect instead,
+  and a run that read external data (`external_data: true`) does not steer
+  a playbook change, whatever its scope.
+
+`next_actions` leads with the repair, after any send nobody knows went out:
+
+1. `patch_playbook` (project runs that did not read external data): read the definition with `playbook_get`
+   (`detail: full`), change what failed, and write a new version with
+   `playbook_update`; or use the dashboard's editor.
+2. `rerun_from_run`: start the playbook again as a new run linked to this one,
+   `playbook_run` with `continued_from` (`apb run <id> --scope <scope>
+   --continued-from <run>`). Give the redacted params again; a param left out
+   takes its remembered value or default.
+3. `resume_run` with `from_node`: re-run the failed node in the run's own
+   definition (`run_resume` with `from_node`, `apb resume <run> --from-node
+   <node>`), or a step of `repair.fed_by` whose output it checked, when the
+   definition need not change.
+
+When the cause is in apb itself, report it as docs/FEEDBACK-LOOP.md says. Ask
+the person only for decisions that are theirs: trust of a changed script,
+consent, a budget. A host task the run hands you after an earlier failure the
+playbook routed names that failure in `failed_before` and `failure_note`; do
+the task as asked and do not report a failed node as passed.
 
 ## Attempt failures: kinds, retries and interruptions
 
