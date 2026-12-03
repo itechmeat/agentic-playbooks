@@ -361,8 +361,8 @@ pub fn run_limits(events: &[Event]) -> Vec<crate::event::RunLimit> {
 
 mod repair;
 pub use repair::{
-    REPAIR_OUTPUT_MAX_BYTES, RepairView, SCOPE_UNKNOWN, WHY_NOT_EXTERNAL_DATA, WHY_NOT_GLOBAL,
-    WHY_NOT_SHIPPED, WHY_NOT_UNREADABLE,
+    REPAIR_OUTPUT_MAX_BYTES, RepairView, SCOPE_UNKNOWN, WHY_NOT_EXTERNAL_DATA, WHY_NOT_SHIPPED,
+    WHY_NOT_UNREADABLE,
 };
 mod started;
 pub use started::{

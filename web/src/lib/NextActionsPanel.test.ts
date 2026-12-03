@@ -476,23 +476,45 @@ describe('NextActionsPanel', () => {
     })
   })
 
+  const patchAction = (scope: string, command: string): NextAction => ({
+    code: 'patch_playbook',
+    run_id: 'parent',
+    target: { node: 'check' },
+    args: [
+      { name: 'id', value: { kind: 'given', value: 'gate pb' }, required: true },
+      { name: 'scope', value: { kind: 'given', value: scope }, required: true },
+      { name: 'yaml', value: { kind: 'supplied', hint: 'the corrected definition' }, required: true },
+    ],
+    principals: ['person', 'host'],
+    ready: true,
+    command,
+    reason: 'patch the playbook `gate pb`',
+  })
+
   it('a patch action links to the editor', () => {
-    const patch: NextAction = {
-      code: 'patch_playbook',
-      run_id: 'parent',
-      target: { node: 'check' },
-      args: [
-        { name: 'id', value: { kind: 'given', value: 'gate pb' }, required: true },
-        { name: 'yaml', value: { kind: 'supplied', hint: 'the corrected definition' }, required: true },
-      ],
-      principals: ['person', 'host'],
-      ready: true,
-      reason: 'patch the playbook `gate pb`',
-    }
+    const patch = patchAction('project', "apb update --scope=project 'gate pb' '<file>'")
     show({ actions: runActions([patch], { status: 'failed', stop: 'finished' }) })
     const link = byTestId('next-action-edit')!.querySelector('a')!
     expect(link.getAttribute('href')).toBe('#/edit/w/gate%20pb')
+    expect(byTestId('next-action-cli')!.textContent).toContain('apb update --scope=project')
     expect(byTestId('next-action-no-line')).toBeNull()
+  })
+
+  it('a patch action without a command line names no command to run', () => {
+    const patch = { ...patchAction('project', ''), command: undefined }
+    show({ actions: runActions([patch], { status: 'failed', stop: 'finished' }) })
+    const edit = byTestId('next-action-edit')!
+    expect(edit.textContent).toContain('or with MCP playbook_update.')
+    expect(edit.textContent).not.toContain('and run:')
+    expect(byTestId('next-action-cli')).toBeNull()
+  })
+
+  it('a global patch action shows its command line and no editor link', () => {
+    const patch = patchAction('global', "apb update --scope=global 'gate pb' '<file>'")
+    show({ actions: runActions([patch], { status: 'failed', stop: 'finished' }) })
+    expect(byTestId('next-action-edit')).toBeNull()
+    expect(byTestId('next-actions')!.querySelector('a[href^="#/edit/"]')).toBeNull()
+    expect(byTestId('next-action-cli')!.textContent).toContain('apb update --scope=global')
   })
 
   it('hides itself when every action has a control elsewhere', () => {

@@ -1621,6 +1621,169 @@ fn stop_of_a_parent_driven_child_leaves_the_journal_to_the_live_parent_drive() {
     );
 }
 
+/// A project with a `parent` playbook whose one node runs the `child`
+/// playbook: the child's node `w` runs `scripts/w.sh` (written by the
+/// caller), and the parent has no way past a failed child.
+fn seed_parent_of_child(root: &Path, child_script: &str) {
+    init_project(root).unwrap();
+    let version = |id: &str, yaml: &str| {
+        let vdir = root.join(".apb/playbooks").join(id).join("1.0.0");
+        fs::create_dir_all(vdir.join("scripts")).unwrap();
+        fs::write(vdir.join("playbook.yaml"), yaml).unwrap();
+        fs::write(
+            root.join(".apb/playbooks").join(id).join("current"),
+            "1.0.0",
+        )
+        .unwrap();
+    };
+    version(
+        "child",
+        "schema: 2\nid: child\nname: child\nversion: 1.0.0\nnodes:\n  \
+         - { id: s, type: start }\n  - { id: w, type: script, script: \"scripts/w.sh\", runner: sh }\n  \
+         - { id: f, type: finish, outcome: success }\nedges:\n  - { from: s, to: w }\n  \
+         - { from: w, to: f }\n",
+    );
+    fs::write(
+        root.join(".apb/playbooks/child/1.0.0/scripts/w.sh"),
+        child_script,
+    )
+    .unwrap();
+    version(
+        "parent",
+        "schema: 2\nid: parent\nname: parent\nversion: 1.0.0\nnodes:\n  \
+         - { id: s, type: start }\n  - { id: c, type: playbook, playbook: child }\n  \
+         - { id: f, type: finish, outcome: success }\nedges:\n  - { from: s, to: c }\n  \
+         - { from: c, to: f }\n",
+    );
+}
+
+/// What ended a run: its `run_aborted` or `run_finished` event.
+fn run_end(events: &[apb_engine::event::Event]) -> Option<&'static str> {
+    events.iter().find_map(|e| match &e.payload {
+        EventPayload::RunAborted { .. } => Some("aborted"),
+        EventPayload::RunFinished { .. } => Some("finished"),
+        _ => None,
+    })
+}
+
+/// `apb stop` of a parent whose child is in flight, end to end: the stop is
+/// posted to the parent and to the child, the child's own watcher kills it,
+/// and the parent ends `Aborted`, never `failed` on the child's wreckage.
+/// Which watcher polls first is up to the clock (`WATCH_INTERVAL` is 200 ms),
+/// so this is path coverage of the real `apb stop` flow; the window itself is
+/// pinned by the test below.
+#[cfg(unix)]
+#[test]
+fn a_stop_of_a_parent_whose_child_runs_ends_the_parent_aborted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let d = root.display();
+    seed_parent_of_child(
+        root,
+        &format!("touch '{d}/child_running'\nwhile true; do sleep 0.05; done\n"),
+    );
+
+    let run_root = root.to_path_buf();
+    let (tx, rx) = mpsc::channel::<Result<RunResult, EngineError>>();
+    std::thread::spawn(move || {
+        let _ = tx.send(run(&run_root, "parent", None, RunOptions::default()));
+    });
+    let run_id = find_run_id(root, "parent-");
+    poll_until("the child's node to be in flight", || {
+        root.join("child_running").is_file().then_some(())
+    });
+
+    stop_run(root, &run_id).unwrap();
+    let res = rx
+        .recv_timeout(ABORT_DEADLINE)
+        .expect("the drive returns after the stop")
+        .unwrap();
+    assert_eq!(res.outcome, RunStatus::Aborted);
+
+    let events = read_all(&root.join(".apb/runs").join(&run_id)).unwrap();
+    let child = events.iter().find_map(|e| match &e.payload {
+        EventPayload::ChildRunStarted { run_id, .. } => Some(run_id.clone()),
+        _ => None,
+    });
+    let child = child.expect("the child run was started");
+    assert_eq!(
+        run_end(&read_all(&root.join(".apb/runs").join(&child)).unwrap()),
+        Some("aborted"),
+        "the child ended aborted"
+    );
+    assert_eq!(
+        run_end(&events),
+        Some("aborted"),
+        "the parent ended aborted, its journal: {events:?}"
+    );
+}
+
+/// The line `post_control` writes for an `apb stop` as the first entry of
+/// an empty queue.
+const STOP_LINE: &str = r#"{"seq":0,"cmd":"abort","reason":"stop requested","by":"operator"}"#;
+
+/// The race itself, pinned: the child's script appends the `Abort` an `apb
+/// stop` posts to the PARENT's queue (`STOP_LINE`) and exits 1 at once.
+/// `APB_TEST_STOP_WATCH_DELAY_MS` holds every watcher's first poll back far
+/// past the child's run, so the parent's drive reaches its short-circuit
+/// with its `run_cancel` flag unset and the `Abort` unapplied in the queue:
+/// only the queue read of `scheduler::stop_landed` sees the stop. Without
+/// it the child's failure is routed first and the parent ends `failed`.
+#[cfg(unix)]
+#[test]
+fn an_abort_the_child_left_in_the_parents_queue_ends_the_parent_aborted() {
+    use apb_engine::control::ControlEntry;
+    use apb_engine::pause::kind::PauseBy;
+    let posted = ControlEntry {
+        seq: 0,
+        cmd: Control::Abort {
+            reason: "stop requested".into(),
+            by: Some(PauseBy::Operator),
+            graceful: false,
+        },
+    };
+    assert_eq!(serde_json::to_string(&posted).unwrap(), STOP_LINE);
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let d = root.display();
+    seed_parent_of_child(
+        root,
+        &format!(
+            "p=$(ls -d '{d}/.apb/runs'/parent-* | head -n 1)\n\
+             printf '%s\\n' '{STOP_LINE}' >> \"$p/control.jsonl\"\n\
+             exit 1\n"
+        ),
+    );
+
+    let _lock = common::env_lock();
+    let _held = common::EnvVar::set("APB_TEST_STOP_WATCH_DELAY_MS", "3000");
+    let res = run(root, "parent", None, RunOptions::default()).unwrap();
+    assert_eq!(res.outcome, RunStatus::Aborted, "the drive's own result");
+    let run_dir = root.join(".apb/runs").join(&res.run_id);
+    let events = read_all(&run_dir).unwrap();
+    let by = events.iter().find_map(|e| match &e.payload {
+        EventPayload::RunAborted { by, .. } => Some(*by),
+        EventPayload::RunFinished { .. } => Some(None),
+        _ => None,
+    });
+    assert_eq!(
+        by,
+        Some(Some(PauseBy::Operator)),
+        "the parent ended aborted by the operator, its journal: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(&e.payload, EventPayload::ChildRunStarted { run_id, .. } if read_all(&root.join(".apb/runs").join(run_id)).unwrap().iter().any(|e| matches!(&e.payload, EventPayload::NodeFinished { status, .. } if status == "failed")))),
+        "the child's node failed on the script's exit, so the wreckage was there to route: {events:?}"
+    );
+    // The cursor the drive left is at the line the script wrote: the
+    // top-of-loop scan applied it, and nothing else is pending.
+    assert_eq!(read_control_cursor(&run_dir).unwrap(), Some(0));
+    assert!(read_control_after(&run_dir, Some(0)).unwrap().is_empty());
+}
+
 // --- PR 21a: what a stop does to the walk of a profile's chain ---
 
 /// A stub agent that succeeds at once when its argv names the fallback

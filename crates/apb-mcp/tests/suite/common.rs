@@ -57,6 +57,17 @@ pub fn registry_sandbox() -> ConfigSandbox {
     sandbox(&["CI", "APB_NO_REGISTRY"])
 }
 
+/// A [`config_sandbox`] that is the default config dir too (a test build's
+/// `APB_TEST_DEFAULT_CONFIG_DIR`), so it is not a redirected config dir:
+/// its own `policy.yaml` decides the settings an agent channel holds to the
+/// default dir's under a redirect (`trust.agent_script_approval`).
+pub fn default_config_sandbox() -> ConfigSandbox {
+    let sandbox = sandbox(&["APB_TEST_DEFAULT_CONFIG_DIR"]);
+    // SAFETY: under ENV_LOCK, which the sandbox holds until drop.
+    unsafe { std::env::set_var("APB_TEST_DEFAULT_CONFIG_DIR", sandbox.path()) };
+    sandbox
+}
+
 fn sandbox(cleared: &[&'static str]) -> ConfigSandbox {
     let lock = env_lock();
     let dir = tempfile::tempdir().unwrap();

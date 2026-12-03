@@ -116,13 +116,34 @@ pub fn full_estimate(e: &RunEstimate) -> Value {
     v
 }
 
-/// The estimate of playbook `id` (`version`, else current) of the project
-/// at `root`, before a start, in the project's configured execution mode.
-pub fn playbook_estimate(root: &Path, id: &str, version: Option<&str>) -> Result<Value, ToolError> {
+/// The estimate of playbook `id` (`version`, else current) of the store
+/// `scope` names, before a start in the project at `root`, in the
+/// project's configured execution mode: for a global playbook, the
+/// estimate a global start of it computes.
+pub fn playbook_estimate(
+    root: &Path,
+    id: &str,
+    version: Option<&str>,
+    scope: apb_core::scope::Scope,
+) -> Result<Value, ToolError> {
+    use apb_core::scope::{Origin, PlaybookRef, Scope};
     let mode = apb_core::execution::resolve_for(root, &Default::default())
         .map(|r| r.mode)
         .unwrap_or_default();
-    let e = apb_engine::run_estimate::for_playbook(root, id, version, mode.as_str())?;
+    let e = match scope {
+        Scope::Project => apb_engine::run_estimate::for_playbook(root, id, version, mode.as_str())?,
+        Scope::Global => {
+            let resolved = apb_core::store::resolve(
+                root,
+                &PlaybookRef {
+                    origin: Origin::Global,
+                    id: id.to_string(),
+                    version: version.map(str::to_string),
+                },
+            )?;
+            apb_engine::run_estimate::for_resolved_playbook(&resolved, mode.as_str())?
+        }
+    };
     Ok(full_estimate(&e))
 }
 

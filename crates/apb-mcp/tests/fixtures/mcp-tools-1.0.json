@@ -1880,6 +1880,10 @@
           false,
           null
         ],
+        "scope": [
+          "x",
+          null
+        ],
         "version": [
           "x",
           null
@@ -1922,6 +1926,20 @@
           "id": {
             "types": [
               "string"
+            ]
+          },
+          "scope": {
+            "union": [
+              {
+                "types": [
+                  "string"
+                ]
+              },
+              {
+                "types": [
+                  "null"
+                ]
+              }
             ]
           },
           "version": {
@@ -2070,6 +2088,10 @@
       "base": {},
       "boundaries": {},
       "examples": {
+        "scope": [
+          "x",
+          null
+        ],
         "workspace": [
           "x",
           null
@@ -2077,6 +2099,20 @@
       },
       "input": {
         "properties": {
+          "scope": {
+            "union": [
+              {
+                "types": [
+                  "string"
+                ]
+              },
+              {
+                "types": [
+                  "null"
+                ]
+              }
+            ]
+          },
           "workspace": {
             "union": [
               {
@@ -3479,12 +3515,111 @@
         "yaml": "x"
       },
       "boundaries": {},
-      "examples": {},
+      "examples": {
+        "remove_scripts": [
+          [],
+          null
+        ],
+        "scope": [
+          "x",
+          null
+        ],
+        "scripts": [
+          [],
+          null
+        ],
+        "scripts[].executable": [
+          false,
+          null
+        ]
+      },
       "input": {
         "properties": {
           "id": {
             "types": [
               "string"
+            ]
+          },
+          "remove_scripts": {
+            "union": [
+              {
+                "items": {
+                  "types": [
+                    "string"
+                  ]
+                },
+                "types": [
+                  "array"
+                ]
+              },
+              {
+                "types": [
+                  "null"
+                ]
+              }
+            ]
+          },
+          "scope": {
+            "union": [
+              {
+                "types": [
+                  "string"
+                ]
+              },
+              {
+                "types": [
+                  "null"
+                ]
+              }
+            ]
+          },
+          "scripts": {
+            "union": [
+              {
+                "items": {
+                  "properties": {
+                    "content": {
+                      "types": [
+                        "string"
+                      ]
+                    },
+                    "executable": {
+                      "union": [
+                        {
+                          "types": [
+                            "boolean"
+                          ]
+                        },
+                        {
+                          "types": [
+                            "null"
+                          ]
+                        }
+                      ]
+                    },
+                    "path": {
+                      "types": [
+                        "string"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ],
+                  "types": [
+                    "object"
+                  ]
+                },
+                "types": [
+                  "array"
+                ]
+              },
+              {
+                "types": [
+                  "null"
+                ]
+              }
             ]
           },
           "yaml": {
@@ -3509,6 +3644,10 @@
       },
       "boundaries": {},
       "examples": {
+        "scope": [
+          "x",
+          null
+        ],
         "workspace": [
           "x",
           null
@@ -3519,6 +3658,20 @@
           "id": {
             "types": [
               "string"
+            ]
+          },
+          "scope": {
+            "union": [
+              {
+                "types": [
+                  "string"
+                ]
+              },
+              {
+                "types": [
+                  "null"
+                ]
+              }
             ]
           },
           "workspace": {

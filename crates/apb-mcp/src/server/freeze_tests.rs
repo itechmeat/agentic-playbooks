@@ -2653,6 +2653,11 @@ const MACHINE_CODES: &[(&str, &str, &str)] = &[
     ),
     (
         "mcp",
+        crate::tools::trial::SCRIPT_APPROVAL_NEEDS_A_PERSON,
+        "apb_mcp::tools::trial::SCRIPT_APPROVAL_NEEDS_A_PERSON",
+    ),
+    (
+        "mcp",
         apb_engine::start_key::CONFLICT,
         "apb_engine::start_key::CONFLICT",
     ),
@@ -2926,11 +2931,7 @@ const MACHINE_CODES: &[(&str, &str, &str)] = &[
         "unknown_execution",
         "apb_mcp::server::run::playbook_run_for",
     ),
-    (
-        "mcp",
-        "unknown_scope",
-        "apb_mcp::server::run::playbook_run_for",
-    ),
+    ("mcp", "unknown_scope", "apb_mcp::tools::unknown_scope"),
     ("mcp", "unknown_format", "apb_mcp::server::run::run_report"),
     (
         "mcp",

@@ -629,13 +629,31 @@ mod tests {
         let patch = action(
             ActionCode::PatchPlaybook,
             host.clone(),
-            vec![given("id", "p"), supplied("yaml")],
+            vec![
+                given("id", "p"),
+                given("scope", "global"),
+                supplied("yaml"),
+                ActionArg {
+                    required: false,
+                    ..supplied("scripts")
+                },
+            ],
         );
+        let shown = render(&patch, ActionCaller::Host);
+        let scripts = shown["fill"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "scripts")
+            .unwrap_or_else(|| panic!("scripts is not listed to fill: {shown}"));
+        assert_eq!(scripts["required"], false);
         let (tool, args) = filled(&patch);
         assert_eq!(tool, "playbook_update");
         assert!(args.get("run_id").is_none(), "{args}");
-        let parsed: crate::server::PlaybookWriteArgs = serde_json::from_value(args).unwrap();
+        let parsed: crate::server::PlaybookUpdateArgs = serde_json::from_value(args).unwrap();
         assert_eq!((parsed.id.as_str(), parsed.yaml.as_str()), ("p", "filled"));
+        assert_eq!(parsed.scope.as_deref(), Some("global"));
+        assert!(parsed.scripts.is_none());
 
         let rerun = action(
             ActionCode::RerunFromRun,

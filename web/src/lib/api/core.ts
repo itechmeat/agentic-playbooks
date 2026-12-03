@@ -743,8 +743,10 @@ export const saveLayout = (id: string, version: string, layout: unknown, workspa
 export const fetchDiff = (id: string, from: string, to: string, workspace = '') =>
   getJson<VersionDiff>(`${pb(id)}/diff${qs({ from, to, workspace })}`)
 
-export const fetchVersions = (id: string, workspace = '') =>
-  getJson<VersionInfo[]>(`${pb(id)}/versions${qs({ workspace })}`)
+// A global playbook's versions with `scope` 'global' (the project's
+// otherwise).
+export const fetchVersions = (id: string, workspace = '', scope?: 'project' | 'global') =>
+  getJson<VersionInfo[]>(`${pb(id)}/versions${qs({ workspace, scope })}`)
 
 // `consentNonce` is sent only after the person confirmed the playbook's
 // irreversible effects in the Run dialog: it is the `consent_nonce` of the

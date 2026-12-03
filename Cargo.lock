@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agentic-playbooks-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "agentic-playbooks-core",
  "base64 0.23.1",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "agentic-playbooks-decide"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "agentic-playbooks-decide",
  "serde",
@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "agentic-playbooks-engine"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "agentic-playbooks-core",
  "agentic-playbooks-decide",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "agentic-playbooks-mcp"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "agentic-playbooks-core",
  "agentic-playbooks-decide",
@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "agentic-playbooks-mcp-client"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "agentic-playbooks-core",
  "agentic-playbooks-mcp-client",
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "agentic-playbooks-server"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "agentic-playbooks-core",
  "agentic-playbooks-engine",
@@ -252,7 +252,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "apb"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "agentic-playbooks-core",
  "agentic-playbooks-engine",
@@ -2048,9 +2048,9 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "lettre"
-version = "0.11.24"
+version = "0.11.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f294f3d7cdb313e578acef7d7727d4e8d897e0fcd0d6d58c19959cec95073f19"
+checksum = "15000d8223b52e56d577590183331413c0ef732ebdd9c9b6aebce15824aba899"
 dependencies = [
  "base64 0.23.1",
  "email-encoding",
@@ -2147,9 +2147,9 @@ checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 
 [[package]]
 name = "mail-parser"
-version = "1.0.2"
+version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e57f7caaeb0071026b4be388c81e9c253853d9ed072a3061d425ef1c1b1b569"
+checksum = "d8327f86a65209fd5f54006de983f5ee116135a85e6e529442c069adc098ae21"
 dependencies = [
  "encodify",
  "hashify",
@@ -3264,9 +3264,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -3321,9 +3321,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.1"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
@@ -3539,7 +3539,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

@@ -116,7 +116,7 @@ fn a_forward_patch_of_an_executed_node_becomes_the_candidate() {
         "1.0.0"
     );
     // playbook_get names the candidate with its provenance.
-    let got = playbook_get(dir.path(), "demo", None, DetailMode::Summary).unwrap();
+    let got = playbook_get(dir.path(), "demo", None, DetailMode::Summary, None).unwrap();
     assert_eq!(got["candidate"]["version"], "1.0.1");
     assert_eq!(got["candidate"]["provenance"]["scope"], "next_runs");
     assert_eq!(got["candidate"]["provenance"]["run_id"], run_id.as_str());

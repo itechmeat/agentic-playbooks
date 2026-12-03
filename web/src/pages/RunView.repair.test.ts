@@ -48,11 +48,11 @@ describe('RunView repair', () => {
     expect(byTestId('run-repair-why-not')).toBeNull()
   })
 
-  it('says why a global run is not patched, and names no node for a goal failure', () => {
-    show(repair({ node: null, status: null, output: '', scope: 'global', patchable: false, why_not: 'a global playbook cannot be updated by this apb version' }))
+  it('says why a shipped playbook is not patched, and names no node for a goal failure', () => {
+    show(repair({ node: null, status: null, output: '', scope: 'global', patchable: false, why_not: 'the playbook ships with apb: a defect in it is an apb defect, report it' }))
     expect(byTestId('run-repair-node')!.textContent).toContain('No failed node')
     expect(byTestId('run-repair-output')).toBeNull()
-    expect(byTestId('run-repair-why-not')!.textContent).toContain('global playbook')
+    expect(byTestId('run-repair-why-not')!.textContent).toContain('ships with apb')
   })
 
   it('shows nothing for a run without a repair object', () => {

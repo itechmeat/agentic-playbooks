@@ -4,7 +4,8 @@ use apb_core::launch::floor::SaveChannel;
 use apb_core::registry::{PlaybookSummary, Registry, RegistryError};
 use apb_core::validate::{Severity, ValidationContext, validate};
 use apb_core::versioning::{
-    delete_playbook, list_versions_with_provenance, save_definition_by, save_layout, version_diff,
+    PlaybookStore, delete_playbook, list_versions_with_provenance_in, save_definition_by,
+    save_layout, version_diff,
 };
 use axum::extract::{Path as AxPath, Query, State};
 use axum::http::StatusCode;
@@ -762,19 +763,36 @@ pub(crate) async fn get_diff(
     }
 }
 
+#[derive(Deserialize)]
+pub(crate) struct VersionsQuery {
+    workspace: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+/// The versions of playbook `id` with their provenance: the project's, or
+/// with `scope=global` the global store's (no workspace needed; a missing
+/// store is 404).
 pub(crate) async fn list_versions_handler(
     State(state): State<AppState>,
     AxPath(id): AxPath<String>,
-    Query(q): Query<WorkspaceQuery>,
+    Query(q): Query<VersionsQuery>,
 ) -> impl IntoResponse {
     if !is_safe_id(&id) {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
-    let root = match resolve_root(&state, q.workspace.as_deref()) {
-        Ok(r) => r,
+    let store = match origin_of(q.scope.as_deref()) {
         Err(e) => return e,
+        Ok(apb_core::scope::Origin::Global) => match apb_core::store::global_playbooks_parent() {
+            Some(parent) => PlaybookStore::global(parent),
+            None => return (StatusCode::NOT_FOUND, "not found").into_response(),
+        },
+        Ok(_) => match resolve_root(&state, q.workspace.as_deref()) {
+            Ok(root) => PlaybookStore::project(&root),
+            Err(e) => return e,
+        },
     };
-    match list_versions_with_provenance(&root, &id) {
+    match list_versions_with_provenance_in(&store, &id) {
         Ok(infos) => Json(infos).into_response(),
         Err(e) => versioning_error(e),
     }

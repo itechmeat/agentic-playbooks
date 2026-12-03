@@ -165,7 +165,12 @@ pub(crate) async fn get_estimate_handler(
     };
     let version = q.version;
     let res = tokio::task::spawn_blocking(move || {
-        mcp_budget::playbook_estimate(&root, &id, version.as_deref())
+        mcp_budget::playbook_estimate(
+            &root,
+            &id,
+            version.as_deref(),
+            apb_core::scope::Scope::Project,
+        )
     })
     .await;
     match res {

@@ -89,11 +89,16 @@ impl Fx {
 
     /// [`Self::run`], started with `external_data` as given.
     fn run_flagged(&self, id: &str, external_data: bool) -> Run {
+        self.run_of(id, "p", external_data)
+    }
+
+    /// [`Self::run_flagged`] of the playbook `playbook`.
+    fn run_of(&self, id: &str, playbook: &str, external_data: bool) -> Run {
         let dir = self.root().join(".apb/runs").join(id);
         let mut log = EventLog::create(&dir).unwrap();
         std::fs::write(dir.join("playbook.yaml"), PLAYBOOK).unwrap();
         log.append(EventPayload::RunStarted {
-            playbook: "p".into(),
+            playbook: playbook.into(),
             version: "1.0.0".into(),
             definition: None,
             external_data,
@@ -1242,7 +1247,7 @@ fn a_failed_project_run_offers_the_three_repair_actions() {
 }
 
 #[test]
-fn a_failed_global_run_offers_no_patch() {
+fn a_failed_global_run_offers_the_patch_with_its_scope() {
     let fx = Fx::new();
     let mut r = fx.run("rg");
     r.ev(json!({"type": "run_provenance", "origin": "global"}));
@@ -1251,14 +1256,38 @@ fn a_failed_global_run_offers_no_patch() {
     assert_eq!(
         codes(&a),
         vec![
+            ActionCode::PatchPlaybook,
             ActionCode::RerunFromRun,
             ActionCode::ResumeRun,
             ActionCode::ReadReport
         ]
     );
+    let patch = action_of(&a, ActionCode::PatchPlaybook);
+    assert_eq!(given_value(patch, "id"), "p");
+    assert_eq!(given_value(patch, "scope"), "global");
+    assert!(!arg(patch, "scripts").required);
+    assert!(patch.reason.contains("global playbook"), "{}", patch.reason);
     let rerun = action_of(&a, ActionCode::RerunFromRun);
     assert_eq!(given_value(rerun, "scope"), "global");
     assert_eq!(given_value(rerun, "continued_from"), "rg");
+}
+
+/// A shipped playbook is reported, never patched, in either scope.
+#[test]
+fn an_apb_prefixed_global_run_offers_no_patch() {
+    let fx = Fx::new();
+    let mut r = fx.run_of("rs", "apb-x", false);
+    r.ev(json!({"type": "run_provenance", "origin": "global"}));
+    r.failed_at("work");
+    let a = fx.observe("rs");
+    assert_eq!(
+        codes(&a),
+        vec![
+            ActionCode::RerunFromRun,
+            ActionCode::ResumeRun,
+            ActionCode::ReadReport
+        ]
+    );
 }
 
 /// A run that read external data does not steer a playbook change: no
@@ -1378,10 +1407,15 @@ fn the_repair_commands_render() {
     );
     let resume = command::render(action_of(&a, ActionCode::ResumeRun), &none).unwrap();
     assert_eq!(resume.argv, ["apb", "resume", "--from-node=work", "rc"]);
-    // The patch has no command: MCP playbook_update or the dashboard.
+    // The patch names `apb update` with a file the person writes.
     let fx = Fx::new();
     let mut r = fx.run("rp");
     r.failed_at("work");
     let a = fx.observe("rp");
-    assert!(command::render(action_of(&a, ActionCode::PatchPlaybook), &none).is_none());
+    let patch = command::render(action_of(&a, ActionCode::PatchPlaybook), &none).unwrap();
+    assert_eq!(
+        patch.argv,
+        ["apb", "update", "--scope=project", "p", "<file>"]
+    );
+    assert!(!patch.runnable);
 }

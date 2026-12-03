@@ -292,7 +292,7 @@ fn a_changed_script_resets_the_count() {
         "pb",
         Some("1.0.0"),
         Some(&trust),
-        apb_core::trust::OriginKind::LocallyApproved,
+        apb_core::versioning::approval::Approver::Person,
     )
     .unwrap();
     let err = p.run(unattended_opts()).unwrap_err();

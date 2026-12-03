@@ -1686,9 +1686,10 @@ scope: string,
  */
 params: { [key in string]: string } | null, 
 /**
- * Whether the driver may patch the playbook (a project playbook whose
- * id is not reserved for the playbooks apb ships, in a run that did
- * not read external data).
+ * Whether the driver may patch the playbook (a project or a global
+ * playbook whose id is not reserved for the playbooks apb ships, in a
+ * run that did not read external data, whose scope is known): it is
+ * patched where it lives, with `scope`.
  */
 patchable: boolean, why_not?: string, };
 
@@ -3807,7 +3808,8 @@ sha256: string, bytes: number, executable: boolean, };
 
 export type ImportProvenance = { 
 /**
- * `sha256:<hex>` of the bundle file as read.
+ * `sha256:<hex>` of the bundle as read: the file's bytes, or the
+ * canonical JSON of a bundle read from no file.
  */
 bundle_digest: string, 
 /**
@@ -3831,7 +3833,26 @@ scripts?: Array<ScriptEntry>,
  * The trust digest of the version the import wrote: what an approval
  * of the import must name.
  */
-digest: string, };
+digest: string, 
+/**
+ * Set only for the bundle a playbook update assembled from its changed
+ * scripts ([`crate::bundle::update_with_scripts`]): the channel of the
+ * update and the version it was written on. Absent for `apb import`. Nothing
+ * reads it to decide: the approval rule reads `scripts`.
+ */
+update?: UpdateOrigin, };
+
+export type UpdateOrigin = { 
+/**
+ * The channel the update came through ([`UpdateVia::as_str`]):
+ * `terminal`, `cli_unattended` or `mcp`. Shown, never decided by.
+ */
+by: string, 
+/**
+ * The version number `current` named when the update read it: the
+ * version the write is pinned to, whatever `current` names meanwhile.
+ */
+base_version: string, };
 
 export type ComparableKey = { criterion: string, digest: string, 
 /**
@@ -4326,7 +4347,9 @@ evidence?: Array<string>,
  */
 trial?: TrialRecord, 
 /**
- * Where an imported version came from (`created_by: import`).
+ * Where an imported version came from (`created_by: import`): a bundle
+ * file `apb import` read, or the bundle a playbook update assembled
+ * from its changed scripts (`imported.update`).
  */
 imported?: ImportProvenance, 
 /**

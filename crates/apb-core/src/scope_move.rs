@@ -226,12 +226,12 @@ pub fn stale_claims(playbooks: &Path, now: std::time::SystemTime) -> Vec<StaleCl
         if lock_held(playbooks, &id_lock, now) {
             continue;
         }
-        // The pointer lock the draft's move of `current` takes.
-        if names
-            .iter()
-            .any(|n| n.to_str() == Some(CANDIDATE_LOCK_FILE))
-            && lock_held(&path, CANDIDATE_LOCK_FILE, now)
-        {
+        // The pointer lock the draft's move of `current` takes, and the
+        // publication lock its commit takes.
+        let held = |lock: &str| {
+            names.iter().any(|n| n.to_str() == Some(lock)) && lock_held(&path, lock, now)
+        };
+        if held(CANDIDATE_LOCK_FILE) || held(crate::versioning::PUBLISH_LOCK_FILE) {
             continue;
         }
         let left = if staging_of(playbooks, &id) {
