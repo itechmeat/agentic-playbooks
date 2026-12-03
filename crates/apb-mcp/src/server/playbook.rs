@@ -428,7 +428,11 @@ impl WfMcp {
     }
 
     #[tool(
-        description = "Update an existing playbook by creating a new minor version",
+        description = concat!(
+            "Update an existing playbook by creating a new minor version",
+            " ",
+            apb_engine::driver_repair_contract!()
+        ),
         annotations(destructive_hint = true)
     )]
     pub(crate) async fn playbook_update(

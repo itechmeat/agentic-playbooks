@@ -70,9 +70,11 @@ edges:
 "#;
 
 /// A join that requires both branches to succeed. `a` reaches `j` only on
-/// success, so a failed `a` is a dead arrival. `{a}` is `a`'s script and
-/// `{j_out}` the edges out of `j`; the `handled -> lost` failure path exists
-/// only when `j_out` leads into it.
+/// success, so a failed `a` is a dead arrival: its failure goes to `aside`,
+/// which ends its branch (a failure no edge takes would stop the run at `a`
+/// before the join is weighed). `{a}` is `a`'s script and `{j_out}` the edges
+/// out of `j`; the `handled -> lost` failure path exists only when `j_out`
+/// leads into it.
 fn require_playbook(a: &str, j_out: &str) -> String {
     let yaml = format!(
         r#"
@@ -85,6 +87,7 @@ nodes:
   - {{ id: a, type: script, script: "scripts/{a}", runner: sh }}
   - {{ id: b, type: script, script: "scripts/ok.sh", runner: sh }}
   - {{ id: j, type: script, script: "scripts/count.sh", runner: sh }}
+  - {{ id: aside, type: script, script: "scripts/ok.sh", runner: sh }}
   - {{ id: handled, type: script, script: "scripts/ok.sh", runner: sh }}
   - {{ id: lost, type: finish, outcome: failure }}
   - {{ id: done, type: finish, outcome: success }}
@@ -92,6 +95,7 @@ edges:
   - {{ from: start, to: a }}
   - {{ from: start, to: b }}
   - {{ from: a, to: j, condition: {{ type: node_status, node: a, equals: success }} }}
+  - {{ from: a, to: aside, condition: {{ type: node_status, node: a, equals: failure }} }}
   - {{ from: b, to: j, require: all_succeeded }}
 {j_out}  - {{ from: handled, to: lost }}
 "#
@@ -259,23 +263,88 @@ fn cancel_siblings_follows_the_failure_edge_into_a_shared_sink() {
 fn the_default_wait_lets_the_sibling_finish() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    // `rejected` stays reachable through the failure policy, which never
-    // fires here: `a` moves on along its unconditional edge.
+    // `rejected` is reachable through the failure policy: `a`'s unconditional
+    // edge into the implicit join `j` does not carry its failure, so the
+    // policy routes it there while the sibling runs on.
     let yaml = fork_playbook("").replace("nodes:", "defaults:\n  on_failure: rejected\nnodes:");
     seed(root, &yaml, 1);
-    let (_, _, events) = run_events(root);
+    let (outcome, _, events) = run_events(root);
 
     assert!(
         root.join(MARKER).exists(),
         "the sibling must run to completion"
     );
     assert_eq!(finished(&events, "b"), ["succeeded"]);
-    assert_eq!(finished(&events, "j"), ["succeeded"]);
+    // The handler received `a`'s failure, once, through the policy; `a`'s
+    // held edge never reached the join.
+    let hops: Vec<(&str, bool)> = events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::EdgeTraversed {
+                from,
+                to,
+                via_policy,
+                ..
+            } if from == "a" => Some((to.as_str(), *via_policy)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hops, [("rejected", true)]);
+    assert_eq!(count_runs(root), 1);
+    assert_eq!(finished(&events, "rejected"), ["succeeded"]);
+    // Both branches stay live under `wait`: the handler's `rejected -> lost`
+    // and the sibling's `b2 -> j -> done` run side by side, and the first
+    // finish reached ends the run with its own outcome. Which branch gets
+    // there first is not an order the engine fixes, so the test names none.
+    let ends: Vec<&str> = ["lost", "done"]
+        .into_iter()
+        .filter(|n| !finished(&events, n).is_empty())
+        .collect();
+    let expected = match ends.as_slice() {
+        ["lost"] => RunStatus::Failed,
+        ["done"] => RunStatus::Succeeded,
+        other => panic!("the run must end at exactly one finish, ended at {other:?}"),
+    };
+    assert_eq!(outcome, expected);
     assert!(cancelled_by_fork(&events).is_empty());
     assert!(
         !events
             .iter()
             .any(|e| matches!(e.payload, EventPayload::BranchFailed { .. }))
+    );
+}
+
+/// A `fail_fast` fork takes a branch's failure before the routing rule
+/// reads it: the fork's target runs, and the unconditional edge `a -> j`
+/// (held by the rule anyway) is never taken.
+#[test]
+fn a_fail_fast_fork_still_routes_before_the_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    seed(
+        root,
+        &fork_playbook(", fork: { on_branch_failure: fail_fast, on_failure: rejected }"),
+        5,
+    );
+    let (outcome, _, events) = run_events(root);
+
+    assert_eq!(outcome, RunStatus::Failed);
+    assert!(events.iter().any(|e| matches!(
+        &e.payload,
+        EventPayload::BranchFailed { node, policy, .. } if node == "a" && policy == "fail_fast"
+    )));
+    assert_eq!(count_runs(root), 1, "the fork's target ran once");
+    assert_eq!(finished(&events, "lost"), ["succeeded"]);
+    assert!(!events.iter().any(|e| matches!(
+        &e.payload,
+        EventPayload::EdgeTraversed { from, to, .. } if from == "a" && to == "j"
+    )));
+    assert!(
+        !events.iter().any(|e| matches!(
+            &e.payload,
+            EventPayload::RunError { node: Some(n), .. } if n == "a"
+        )),
+        "the fork routed the failure; the rule did not stop the run at `a`"
     );
 }
 

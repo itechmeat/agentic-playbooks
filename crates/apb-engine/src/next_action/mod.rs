@@ -17,9 +17,11 @@
 //! Starts that are refused before a run exists have their own type,
 //! [`start::StartAction`].
 
+mod args;
 pub mod command;
 pub mod deadlines;
 pub mod observation;
+mod repair;
 pub mod start;
 pub(crate) mod start_action;
 mod types;

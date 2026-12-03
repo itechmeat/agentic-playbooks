@@ -26,13 +26,13 @@ fn standing_block_removal_takes_back_only_what_was_written() {
     let written = standing::write(dir.path()).unwrap();
     let path = dir.path().join("AGENTS.md");
     let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, text.replace("Two duties", "Three duties")).unwrap();
+    std::fs::write(&path, text.replace("Three duties", "Four duties")).unwrap();
     let kept = standing::remove(&written);
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert!(
         std::fs::read_to_string(&path)
             .unwrap()
-            .contains("Three duties")
+            .contains("Four duties")
     );
 }
 

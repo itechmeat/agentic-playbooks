@@ -41,12 +41,18 @@ pub enum ActionCode {
     RetryNow,
     ResolveIntent,
     WaitAgain,
+    /// Write a new version of a failed run's project playbook
+    /// (`playbook_update`).
+    PatchPlaybook,
+    /// Start a failed run's playbook again as a new run linked to it
+    /// (`playbook_run` with `continued_from`).
+    RerunFromRun,
     ReadReport,
 }
 
 impl ActionCode {
     /// Every code, in declaration order.
-    pub const ALL: [ActionCode; 13] = [
+    pub const ALL: [ActionCode; 15] = [
         ActionCode::AnswerQuestion,
         ActionCode::DecideReview,
         ActionCode::DecidePublish,
@@ -59,6 +65,8 @@ impl ActionCode {
         ActionCode::RetryNow,
         ActionCode::ResolveIntent,
         ActionCode::WaitAgain,
+        ActionCode::PatchPlaybook,
+        ActionCode::RerunFromRun,
         ActionCode::ReadReport,
     ];
 
@@ -77,6 +85,8 @@ impl ActionCode {
             ActionCode::RetryNow => "retry_now",
             ActionCode::ResolveIntent => "resolve_intent",
             ActionCode::WaitAgain => "wait_again",
+            ActionCode::PatchPlaybook => "patch_playbook",
+            ActionCode::RerunFromRun => "rerun_from_run",
             ActionCode::ReadReport => "read_report",
         }
     }

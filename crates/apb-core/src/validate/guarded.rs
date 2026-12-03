@@ -81,11 +81,16 @@ pub enum GuardedFeature {
     /// runs the step once, skipping nothing and repeating its outside
     /// actions.
     ListSkip,
+    /// A node failed and its routing held an unconditional edge (the failure
+    /// gate rule); an apb before 1.1 would carry the failure along that edge
+    /// on a resume. A run feature: [`guarded_features`] never names it; the
+    /// event log writes it after such a node's failed finish.
+    FailureHeld,
 }
 
 impl GuardedFeature {
     /// Every feature this binary knows, in declaration order.
-    pub const ALL: [GuardedFeature; 15] = [
+    pub const ALL: [GuardedFeature; 16] = [
         GuardedFeature::ApprovalBinding,
         GuardedFeature::PersonOnly,
         GuardedFeature::RequiredApproval,
@@ -101,6 +106,7 @@ impl GuardedFeature {
         GuardedFeature::WaitPark,
         GuardedFeature::EvalDoubles,
         GuardedFeature::ListSkip,
+        GuardedFeature::FailureHeld,
     ];
 
     /// The name a `run_guard` carries.
@@ -121,6 +127,7 @@ impl GuardedFeature {
             GuardedFeature::WaitPark => "wait_park",
             GuardedFeature::EvalDoubles => "eval_doubles",
             GuardedFeature::ListSkip => "list_skip",
+            GuardedFeature::FailureHeld => "failure_held",
         }
     }
 
@@ -214,7 +221,7 @@ mod tests {
     /// Each declaration names its own feature, a definition using several
     /// names each once in declaration order, and a definition using none
     /// needs no guard.
-    /// `deadline:` names `deadline`, and this binary knows fifteen features.
+    /// `deadline:` names `deadline`, and this binary knows sixteen features.
     #[test]
     fn a_deadline_is_a_guarded_feature() {
         let pb = Playbook::from_yaml(
@@ -222,7 +229,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(guarded_features(&pb), vec![GuardedFeature::Deadline]);
-        assert_eq!(GuardedFeature::ALL.len(), 15);
+        assert_eq!(GuardedFeature::ALL.len(), 16);
         assert_eq!(
             GuardedFeature::parse("deadline"),
             Some(GuardedFeature::Deadline)
@@ -388,16 +395,18 @@ mod tests {
         assert!(guarded_features(&plain).is_empty());
     }
 
-    /// `ALL` knows fifteen features, `list_pilot` twelfth, `wait_park`
-    /// thirteenth, `eval_doubles` fourteenth and `list_skip` the last one;
-    /// a guard lists its names in this declaration order.
+    /// `ALL` knows sixteen features, `list_pilot` twelfth, `wait_park`
+    /// thirteenth, `eval_doubles` fourteenth, `list_skip` fifteenth and
+    /// `failure_held` the last one; a guard lists its names in this
+    /// declaration order.
     #[test]
-    fn all_has_fifteen_entries_in_order() {
-        assert_eq!(GuardedFeature::ALL.len(), 15);
+    fn all_has_sixteen_entries_in_order() {
+        assert_eq!(GuardedFeature::ALL.len(), 16);
         assert_eq!(GuardedFeature::ALL[11], GuardedFeature::ListPilot);
         assert_eq!(GuardedFeature::ALL[12], GuardedFeature::WaitPark);
         assert_eq!(GuardedFeature::ALL[13], GuardedFeature::EvalDoubles);
         assert_eq!(GuardedFeature::ALL[14], GuardedFeature::ListSkip);
+        assert_eq!(GuardedFeature::ALL[15], GuardedFeature::FailureHeld);
         assert_eq!(GuardedFeature::EvalDoubles.as_str(), "eval_doubles");
         assert_eq!(
             GuardedFeature::parse("eval_doubles"),
@@ -409,7 +418,7 @@ mod tests {
     }
 
     /// A list node with `skip` names `list_skip`, a list without it does
-    /// not, and `list_skip` is the last name.
+    /// not, and `list_skip` is the last definition feature.
     #[test]
     fn list_skip_is_a_guarded_feature() {
         let skip = playbook(
@@ -425,7 +434,32 @@ mod tests {
             GuardedFeature::parse("list_skip"),
             Some(GuardedFeature::ListSkip)
         );
-        assert_eq!(GuardedFeature::ALL.last(), Some(&GuardedFeature::ListSkip));
+        assert_eq!(GuardedFeature::ALL[14], GuardedFeature::ListSkip);
+    }
+
+    #[test]
+    fn failure_held_parses_and_prints() {
+        assert_eq!(GuardedFeature::FailureHeld.as_str(), "failure_held");
+        assert_eq!(
+            GuardedFeature::parse("failure_held"),
+            Some(GuardedFeature::FailureHeld)
+        );
+        assert_eq!(
+            GuardedFeature::ALL.last(),
+            Some(&GuardedFeature::FailureHeld)
+        );
+    }
+
+    /// A run feature: a definition whose failed gate would hold its
+    /// unconditional edge still names no guard of its own.
+    #[test]
+    fn guarded_features_never_names_failure_held() {
+        let pb = Playbook::from_yaml(
+            "schema: 2\nid: p\nname: p\nversion: 1.0.0\ndeadline: 45m\nnodes:\n  - { id: start, type: start }\n  - { id: check, type: script, script: s.sh, runner: sh }\n  - { id: write, type: agent_task, prompt: w }\n  - { id: done, type: finish, outcome: success }\nedges:\n  - { from: start, to: check }\n  - { from: check, to: write }\n  - { from: write, to: done }\n",
+        )
+        .unwrap();
+        assert_eq!(guarded_features(&pb), vec![GuardedFeature::Deadline]);
+        assert!(!guarded_features(&pb).contains(&GuardedFeature::FailureHeld));
     }
 
     /// A definition with a pilot list and a timer wait names both, the

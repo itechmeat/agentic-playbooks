@@ -276,6 +276,45 @@ pub(crate) fn check_conditions(playbook: &Playbook, r: &mut ValidationReport) {
     }
 }
 
+/// V350: a `script` node whose failure stops the run since apb 1.1, where an
+/// older apb carried it on. It fires when every outgoing edge of the script
+/// is unconditional and not `fallback` (and there is at least one), at least
+/// one of them leads to a target that is not a `finish` node and does not
+/// weigh the failure ([`crate::graphutil::weighs_failure`]), and
+/// `defaults.on_failure` is `route`. A `finish` target is not counted: the
+/// run ended failed there before as well. Only scripts: a script drawn
+/// before a writer is the gate whose failure a run used to carry past.
+pub(crate) fn check_failure_gates(playbook: &Playbook, r: &mut ValidationReport) {
+    if !matches!(playbook.defaults.on_failure, FailurePolicy::Route) {
+        return;
+    }
+    for n in &playbook.nodes {
+        if !matches!(n.kind, NodeKind::Script { .. }) {
+            continue;
+        }
+        let out: Vec<_> = playbook.edges.iter().filter(|e| e.from == n.id).collect();
+        if out.is_empty() || out.iter().any(|e| e.condition.is_some() || e.fallback) {
+            continue;
+        }
+        let held = out.iter().find(|e| {
+            !matches!(
+                playbook.node(&e.to).map(|t| &t.kind),
+                Some(NodeKind::Finish { .. })
+            ) && !crate::graphutil::weighs_failure(playbook, &e.to, &n.id)
+        });
+        if let Some(e) = held {
+            let (node, target) = (&n.id, &e.to);
+            r.warn(
+                "V350",
+                Some(node),
+                format!(
+                    "a failure of `{node}` stops the run here since apb 1.1: its unconditional edge to `{target}` does not carry a failure. Declare `defaults.on_failure: stop` to keep the stop, route the failure with a `fallback` edge, a `node_status: failure` edge or a handler in `defaults.on_failure`, or declare a pair of `node_status` edges (`success` and `failure`) to `{target}` to go on whatever the script prints."
+                ),
+            );
+        }
+    }
+}
+
 pub(crate) fn check_cycles(playbook: &Playbook, r: &mut ValidationReport) {
     // Every cycle must pass through a condition node with max_loops.
     // It's enough to check the SCCs: a component with a cycle must contain such

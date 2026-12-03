@@ -1749,7 +1749,13 @@ pub(crate) fn prepare_placed(
     // too, the concurrency feature exactly when the run took a slot, and
     // `eval_doubles` for a doubled eval run, whose guard goes out in one
     // write with its provenance.
-    let run_guard = run_guard_of(&playbook, deadline.is_some(), key.is_some(), eval_doubles);
+    let run_guard = run_guard_of(
+        &playbook,
+        deadline.is_some(),
+        key.is_some(),
+        eval_doubles,
+        false,
+    );
     journal_provenance(&mut log, provenance, run_guard)?;
     // The list skip's sets, every node's line in one write after the guard,
     // decided under the journal's append lock.
@@ -2085,11 +2091,21 @@ pub(crate) fn run_guard(
             }
         )
     });
+    // A failure this run held (the failure gate rule) keeps its name on
+    // every later guard, a patch's included.
+    let held = events.iter().any(|e| {
+        matches!(
+            &e.payload,
+            EventPayload::RunGuard { requires }
+                if requires.iter().any(|n| n == apb_core::validate::GuardedFeature::FailureHeld.as_str())
+        )
+    });
     run_guard_of(
         playbook,
         crate::run_deadline::in_force(events).is_some(),
         keyed,
         doubled,
+        held,
     )
 }
 
@@ -2098,12 +2114,15 @@ pub(crate) fn run_guard(
 /// (a scenario, an eval and a child ignore the playbook's) and
 /// `concurrency` named exactly when the run took a slot (a child, a
 /// scenario and an eval take none), and `eval_doubles` exactly when the
-/// run is a doubled eval run (a run feature, never the definition's).
+/// run is a doubled eval run (a run feature, never the definition's), and
+/// `failure_held` exactly when a guard of the run already named it (a run
+/// feature the event log writes after a held failure).
 fn run_guard_of(
     playbook: &Playbook,
     deadline: bool,
     concurrency: bool,
     eval_doubles: bool,
+    failure_held: bool,
 ) -> Option<EventPayload> {
     use apb_core::validate::GuardedFeature;
     let mut features: Vec<GuardedFeature> = apb_core::validate::guarded_features(playbook)
@@ -2118,6 +2137,9 @@ fn run_guard_of(
     }
     if eval_doubles {
         features.push(GuardedFeature::EvalDoubles);
+    }
+    if failure_held {
+        features.push(GuardedFeature::FailureHeld);
     }
     features.sort();
     let requires: Vec<String> = features
@@ -2216,12 +2238,12 @@ mod run_guard_tests {
             "schema: 2\nid: p\nname: p\nversion: 1.0.0\nconcurrency: { on_busy: refuse }\nnodes:\n  - { id: start, type: start }\n  - { id: done, type: finish, outcome: success }\nedges:\n  - { from: start, to: done }\n",
         )
         .unwrap();
-        let none = run_guard_of(&pb, false, false, false).map(|p| match p {
+        let none = run_guard_of(&pb, false, false, false, false).map(|p| match p {
             EventPayload::RunGuard { requires } => requires,
             _ => Vec::new(),
         });
         assert_eq!(none, None);
-        let keyed = run_guard_of(&pb, false, true, false).map(|p| match p {
+        let keyed = run_guard_of(&pb, false, true, false, false).map(|p| match p {
             EventPayload::RunGuard { requires } => requires,
             _ => Vec::new(),
         });
@@ -2258,7 +2280,7 @@ mod run_guard_tests {
     fn a_doubled_run_carries_the_eval_doubles_guard() {
         let pb = Playbook::from_yaml(PLAIN).unwrap();
         assert_eq!(
-            requires(run_guard_of(&pb, false, false, true)),
+            requires(run_guard_of(&pb, false, false, true, false)),
             Some(vec!["eval_doubles".to_string()])
         );
         let doubled = [event(
@@ -2275,7 +2297,7 @@ mod run_guard_tests {
         let deadline = PLAIN.replace("version: 1.0.0\n", "version: 1.0.0\ndeadline: 1h\n");
         let pb = Playbook::from_yaml(&deadline).unwrap();
         assert_eq!(
-            requires(run_guard_of(&pb, true, false, true)),
+            requires(run_guard_of(&pb, true, false, true, false)),
             Some(vec!["deadline".to_string(), "eval_doubles".to_string()])
         );
     }
@@ -2325,7 +2347,12 @@ mod run_guard_tests {
         let doubled = || provenance(serde_json::json!({ "eval_doubles": true }));
         let dir = tempfile::tempdir().unwrap();
         let mut log = EventLog::create(dir.path()).unwrap();
-        journal_provenance(&mut log, doubled(), run_guard_of(&pb, false, false, true)).unwrap();
+        journal_provenance(
+            &mut log,
+            doubled(),
+            run_guard_of(&pb, false, false, true, false),
+        )
+        .unwrap();
         let events = crate::event::read_all(dir.path()).unwrap();
         assert_eq!(events.len(), 2);
         assert!(matches!(
@@ -2346,7 +2373,12 @@ mod run_guard_tests {
         let mut log = EventLog::create(dir.path()).unwrap();
         log.fault_next_write(5);
         assert!(
-            journal_provenance(&mut log, doubled(), run_guard_of(&pb, false, false, true)).is_err()
+            journal_provenance(
+                &mut log,
+                doubled(),
+                run_guard_of(&pb, false, false, true, false)
+            )
+            .is_err()
         );
         let lossy = crate::event::read_all_lossy_tail(dir.path()).unwrap();
         assert_eq!(lossy.len(), 1, "the provenance whole, its guard torn");
@@ -2375,7 +2407,12 @@ mod run_guard_tests {
             external_data: false,
         })
         .unwrap();
-        journal_provenance(&mut log, plain(), run_guard_of(&pb, true, false, false)).unwrap();
+        journal_provenance(
+            &mut log,
+            plain(),
+            run_guard_of(&pb, true, false, false, false),
+        )
+        .unwrap();
         let events = crate::event::read_all(dir.path()).unwrap();
         let types: Vec<String> = events
             .iter()
@@ -2394,7 +2431,12 @@ mod run_guard_tests {
         let mut log = EventLog::create(dir.path()).unwrap();
         log.fault_next_write(5);
         assert!(
-            journal_provenance(&mut log, plain(), run_guard_of(&pb, true, false, false)).is_err()
+            journal_provenance(
+                &mut log,
+                plain(),
+                run_guard_of(&pb, true, false, false, false)
+            )
+            .is_err()
         );
         let lossy = crate::event::read_all_lossy_tail(dir.path()).unwrap();
         assert!(

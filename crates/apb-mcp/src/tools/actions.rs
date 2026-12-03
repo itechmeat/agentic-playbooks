@@ -110,6 +110,8 @@ pub(crate) fn tool_of(code: ActionCode) -> &'static str {
         ActionCode::ResolveIntent => "run_intent_resolve",
         ActionCode::WaitAgain => "run_wait",
         ActionCode::ReadReport => "run_report",
+        ActionCode::PatchPlaybook => "playbook_update",
+        ActionCode::RerunFromRun => "playbook_run",
     }
 }
 
@@ -167,19 +169,27 @@ fn tool_value(code: ActionCode, name: &str, value: &str) -> Value {
     }
 }
 
-/// The arguments the action carries, as the tool takes them.
-fn known_arguments(a: &NextAction, caller: ActionCaller) -> Map<String, Value> {
-    let mut out = Map::new();
-    let supervised = matches!(
+/// Whether `caller` takes `a` through a supervisor tool, which names its
+/// run by the session token an action never carries.
+fn supervised(a: &NextAction, caller: ActionCaller) -> bool {
+    matches!(
         a.code,
         ActionCode::SupervisorRetryNode
             | ActionCode::SupervisorContinueFrom
             | ActionCode::SupervisorAbort
     ) || (matches!(a.code, ActionCode::AnswerQuestion | ActionCode::RetryNow)
-        && caller == ActionCaller::Supervisor);
-    // A supervisor tool names its run by the session token, which an
-    // action never carries; every other tool by the run id.
-    if !supervised {
+        && caller == ActionCaller::Supervisor)
+}
+
+/// The arguments the action carries, as the tool takes them.
+fn known_arguments(a: &NextAction, caller: ActionCaller) -> Map<String, Value> {
+    let mut out = Map::new();
+    let supervised = supervised(a, caller);
+    // A supervisor tool names its run by the session token; a playbook tool
+    // (a repair's patch or rerun) takes no run id (`continued_from` carries
+    // it); every other tool names its run by the run id.
+    let playbook_tool = matches!(a.code, ActionCode::PatchPlaybook | ActionCode::RerunFromRun);
+    if !supervised && !playbook_tool {
         out.insert("run_id".into(), json!(a.run_id));
     }
     let node_tools = matches!(
@@ -254,8 +264,7 @@ pub fn render(a: &NextAction, caller: ActionCaller) -> Value {
         .filter_map(|g| fill_entry(a.code, g))
         .collect();
     let arguments = known_arguments(a, caller);
-    let supervised = !arguments.contains_key("run_id");
-    if supervised {
+    if supervised(a, caller) {
         fill.insert(
             0,
             json!({ "name": "token", "required": true, "hint": "your supervisor session token" }),
@@ -586,5 +595,78 @@ mod tests {
             let v = render(&action(code, every.clone(), vec![]), ActionCaller::ReadOnly);
             assert_eq!(v["available_to_caller"], true, "{code:?}");
         }
+        for code in [ActionCode::PatchPlaybook, ActionCode::RerunFromRun] {
+            let v = render(&action(code, every.clone(), vec![]), ActionCaller::ReadOnly);
+            assert_eq!(v["available_to_caller"], false, "{code:?}");
+        }
+    }
+
+    /// The tool call of each repair action, its supplied arguments filled
+    /// in, reads as the arguments of its tool; the two playbook tools carry
+    /// no `run_id`.
+    #[test]
+    fn the_repair_calls_match_their_tool_schemas() {
+        let given = |name: &str, value: &str| ActionArg {
+            name: name.into(),
+            value: ArgValue::Given {
+                value: value.into(),
+            },
+            required: true,
+        };
+        let host = vec![Principal::Person, Principal::Host];
+        let filled = |a: &NextAction| {
+            let v = render(a, ActionCaller::Host);
+            assert_eq!(v["available_to_caller"], true, "{v}");
+            let mut args = v["arguments"].as_object().unwrap().clone();
+            for f in v["fill"].as_array().unwrap() {
+                if f["required"] == true {
+                    args.insert(f["name"].as_str().unwrap().into(), json!("filled"));
+                }
+            }
+            (v["tool"].as_str().unwrap().to_string(), Value::Object(args))
+        };
+
+        let patch = action(
+            ActionCode::PatchPlaybook,
+            host.clone(),
+            vec![given("id", "p"), supplied("yaml")],
+        );
+        let (tool, args) = filled(&patch);
+        assert_eq!(tool, "playbook_update");
+        assert!(args.get("run_id").is_none(), "{args}");
+        let parsed: crate::server::PlaybookWriteArgs = serde_json::from_value(args).unwrap();
+        assert_eq!((parsed.id.as_str(), parsed.yaml.as_str()), ("p", "filled"));
+
+        let rerun = action(
+            ActionCode::RerunFromRun,
+            host.clone(),
+            vec![
+                given("id", "p"),
+                given("scope", "global"),
+                given("continued_from", "r-1"),
+                ActionArg {
+                    required: false,
+                    ..supplied("params")
+                },
+            ],
+        );
+        let (tool, args) = filled(&rerun);
+        assert_eq!(tool, "playbook_run");
+        assert!(args.get("run_id").is_none(), "{args}");
+        let parsed: crate::server::PlaybookRunArgs = serde_json::from_value(args).unwrap();
+        assert_eq!(parsed.id, "p");
+        assert_eq!(parsed.scope.as_deref(), Some("global"));
+        assert_eq!(parsed.continued_from.as_deref(), Some("r-1"));
+
+        let resume = action(
+            ActionCode::ResumeRun,
+            vec![Principal::Person, Principal::Operator, Principal::Host],
+            vec![given("from_node", "check")],
+        );
+        let (tool, args) = filled(&resume);
+        assert_eq!(tool, "run_resume");
+        let parsed: crate::server::RunResumeArgs = serde_json::from_value(args).unwrap();
+        assert_eq!(parsed.run_id, "r-1");
+        assert_eq!(parsed.from_node.as_deref(), Some("check"));
     }
 }

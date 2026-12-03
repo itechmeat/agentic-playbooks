@@ -927,25 +927,26 @@ printf '{"blocking":"0","id":"%s","n":"%s","file":"%s"}\n' "$APB_ITEM_ID" "$n" "
 }
 
 /// The script a commit item runs: it writes its own file and commits it
-/// once, with the `Apb-Run` trailer naming the run. A lock directory under
-/// the ignored `stub/`, made with `mkdir` (atomic in plain sh, no `flock`
-/// command, which macOS does not ship), serializes the commits, so sibling
-/// items never race on git's index (a commit that meets a transient
-/// `index.lock`, git's own or one a read of the tree took, is tried again a
-/// few times); a commit that still fails fails the item, so a lost commit
-/// cannot pass a test.
+/// once, with the `Apb-Run` trailer naming the run. A lock file under the
+/// ignored `stub/` serializes the items' git calls, so sibling items never
+/// meet on git's index: the shell itself creates it under `set -C`, an
+/// exclusive create (`O_EXCL`) that fails while another item holds it. Not
+/// `mkdir`, which is no lock where it checks for the directory before it
+/// creates it and takes a directory that appeared in between as its own
+/// (uutils coreutils, the default `mkdir` of Ubuntu 26.04, does); not
+/// `flock`, which macOS does not ship. apb's own git calls here only read
+/// (`rev-parse`, `log`, `merge-base`, `config`) and take no index lock, so
+/// nothing else holds git's index and a failed commit fails the item: a
+/// lost commit cannot pass a test.
 fn commit_script() -> &'static str {
-    r#"until mkdir stub/git.lock.d 2>/dev/null; do sleep 0.01; done
+    r#"until (set -C; : > stub/git.lock) 2>/dev/null; do sleep 0.01; done
 echo "done-$APB_ITEM_ID" > "item-$APB_ITEM_ID.txt"
-rc=1
-for try in 1 2 3 4 5 6 7 8 9 10; do
-  git add "item-$APB_ITEM_ID.txt" &&
-    git -c user.name=t -c user.email=t@example.com commit -q -m "item $APB_ITEM_ID
+git add "item-$APB_ITEM_ID.txt" &&
+  git -c user.name=t -c user.email=t@example.com commit -q -m "item $APB_ITEM_ID
 
-Apb-Run: $APB_RUN_ID" && { rc=0; break; }
-  sleep 0.1
-done
-rmdir stub/git.lock.d
+Apb-Run: $APB_RUN_ID"
+rc=$?
+rm -f stub/git.lock
 [ "$rc" -eq 0 ] || exit 1
 printf '{"blocking":"0"}\n'
 "#

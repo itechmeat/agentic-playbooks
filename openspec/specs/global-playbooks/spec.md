@@ -25,11 +25,15 @@ A global playbook, one kept in the machine-wide store, is started in the current
 - **THEN** the command exits 2 with "--scope must be project or global" and nothing is started
 
 ### Requirement: A supervised global start is refused
-`apb run --supervise --scope global` SHALL be refused with the code `supervise_global_unsupported` before any definition is read and before any run or remembered input is written.
+`apb run --supervise --scope global` SHALL be refused with the code `supervise_global_unsupported` before any definition is read, and `playbook_run` with `scope: global` and `supervise: "self"` SHALL be refused with `supervise_self_global_unsupported`; neither SHALL write a run or remembered input. Each refusal SHALL say to start the run without supervision and that a failed run returns `repair` from `run_wait` with the next actions.
 
 #### Scenario: Supervise with the global scope
 - **WHEN** a person runs `apb run <id> --scope global --supervise`
-- **THEN** the command exits 2, names `supervise_global_unsupported` and creates no run directory
+- **THEN** the command exits 2, names `supervise_global_unsupported` and the path without supervision, and creates no run directory
+
+#### Scenario: Supervise self over MCP
+- **WHEN** an agent calls `playbook_run` with `scope: global` and `supervise: "self"`
+- **THEN** the answer is `supervise_self_global_unsupported` with a `detail` naming the path without supervision, and no run exists
 
 ### Requirement: A global run never touches a project's candidate line
 A run of a global definition SHALL never be marked a candidate trial, SHALL never settle or re-decide a candidate of a project playbook, SHALL never be counted for a project candidate's comparison or summary or graded by a project playbook's backfill, and a supervisor patch of it SHALL be refused `patch_global_unsupported` before any project definition is read or written.

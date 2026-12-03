@@ -419,6 +419,103 @@ fn without_a_diagnostic_a_finished_dead_end_is_inferred_from_the_recorded_state(
     );
 }
 
+/// A gate whose only edge is unconditional: a failure of `check` holds it.
+const GATE: &str = r#"
+schema: 2
+id: p
+name: p
+version: 1.0.0
+nodes:
+  - { id: start, type: start }
+  - { id: check, type: condition }
+  - { id: write, type: condition }
+  - { id: rescue, type: finish, outcome: failure }
+  - { id: done, type: finish, outcome: success }
+edges:
+  - { from: start, to: check }
+  - { from: check, to: write }
+  - { from: write, to: done }
+"#;
+
+fn held(after_seq: u64) -> Diagnostic {
+    Diagnostic::Route(RouteEvaluated {
+        after_seq,
+        node: "check".into(),
+        execution: 1,
+        item: None,
+        mode: "dead_end".into(),
+        checks: vec![RouteCheck {
+            edge: "e:check>write#1".into(),
+            rank: 0,
+            kind: "unconditional".into(),
+            result: "failure_held".into(),
+            observed: None,
+        }],
+        chosen: Vec::new(),
+    })
+}
+
+#[test]
+fn a_held_edge_reports_failure_held() {
+    let ev = events(&[
+        started_run(),
+        ns("start"),
+        nf("start", "succeeded"),
+        hop("start", "check", &[]),
+        ns("check"),
+        nf("check", "failed"),
+        json!({"type": "run_error", "node": "check", "reason": "bad"}),
+        finished_run("failed"),
+    ]);
+    // Observed from the routing record the failure tail writes.
+    let g = graph(&ev, &one(GATE), &[held(6)]);
+    assert_eq!(state(&g, "e:check>write#1"), &EdgeState::NotTaken);
+    let write = g.not_run.iter().find(|n| n.node == "write").unwrap();
+    assert_eq!(
+        (write.class, write.code),
+        (ExplainClass::Observed, NotRunCode::FailureHeld),
+        "{write:?}"
+    );
+    assert_eq!(
+        write.inputs[0].detail,
+        "its source failed, and an unconditional edge does not carry a failure"
+    );
+    // Without the record, inferred from the recorded state.
+    let g = graph(&ev, &one(GATE), &[]);
+    let write = g.not_run.iter().find(|n| n.node == "write").unwrap();
+    assert_eq!(
+        (write.class, write.code),
+        (ExplainClass::Inferred, NotRunCode::FailureHeld),
+        "{write:?}"
+    );
+}
+
+#[test]
+fn a_held_edge_with_a_handler_hop_reads_failure_held() {
+    let yaml = GATE.replace(
+        "version: 1.0.0\n",
+        "version: 1.0.0\ndefaults: { on_failure: rescue }\n",
+    );
+    let ev = events(&[
+        started_run(),
+        ns("start"),
+        nf("start", "succeeded"),
+        hop("start", "check", &[]),
+        ns("check"),
+        nf("check", "failed"),
+        policy("check", "rescue"),
+        nf("rescue", "succeeded"),
+        finished_run("failed"),
+    ]);
+    let g = graph(&ev, &one(&yaml), &[held(7)]);
+    let write = g.not_run.iter().find(|n| n.node == "write").unwrap();
+    assert_eq!(
+        (write.class, write.code),
+        (ExplainClass::Observed, NotRunCode::FailureHeld),
+        "{write:?}"
+    );
+}
+
 const HANDLER: &str = r#"
 schema: 2
 id: p

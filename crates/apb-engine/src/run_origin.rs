@@ -95,6 +95,19 @@ pub fn parent_run_origin(run_dir: &Path) -> apb_core::scope::Origin {
     }
 }
 
+/// The literal of [`SUPERVISE_GLOBAL_OTHER_WAY`], for the refusal
+/// sentences built from it at compile time.
+macro_rules! supervise_global_other_way {
+    () => {
+        "start it without supervision; when a run fails, run_wait returns repair with the next actions"
+    };
+}
+
+/// What a refusal of supervising or patching a global run names instead:
+/// a run without supervision, which a driver repairs from `run_wait`'s
+/// repair object (failure-gate D8).
+pub const SUPERVISE_GLOBAL_OTHER_WAY: &str = supervise_global_other_way!();
+
 /// Why a run of `scope` cannot be patched as the project playbook of its
 /// id: a global run has no project definition, and a run whose scope is
 /// unknown is refused before any project definition is read. `None` for a
@@ -104,7 +117,10 @@ pub fn patch_refusal(scope: RunScope) -> Option<(&'static str, &'static str)> {
         RunScope::Project => None,
         RunScope::Global => Some((
             "patch_global_unsupported",
-            "a run of a global playbook cannot be patched",
+            concat!(
+                "a run of a global playbook cannot be patched: ",
+                supervise_global_other_way!()
+            ),
         )),
         RunScope::Unreadable => Some((
             "patch_origin_unreadable",

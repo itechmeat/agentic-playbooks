@@ -8,7 +8,7 @@ use apb_core::config::{GlobalConfig, Interaction, SoulDelivery};
 use apb_core::migration::validate_migration;
 use apb_core::profile_store::{self, PlaybookOrigin};
 use apb_core::registry::{Registry, is_safe_segment};
-use apb_core::schema::{FailurePolicy, NodeKind, Outcome, Playbook, WaitFor};
+use apb_core::schema::{NodeKind, Outcome, Playbook, WaitFor};
 use apb_core::store::ResolvedPlaybook;
 use apb_core::validate::{Severity, ValidationContext, validate};
 use apb_core::versioning::{current, promote_policy};
@@ -73,6 +73,7 @@ mod node_workdir;
 // write scope and the proof share); declared here so no module has to go
 // through `node` to reach it.
 mod outcome;
+mod owed_failure;
 mod patch;
 mod pipeline;
 pub(crate) mod prepare;
@@ -139,18 +140,18 @@ pub(crate) use resume::{
 };
 pub use resume::{ResumeDecision, ResumeReason, StartMode, lifecycle_seq, plan_resume};
 use revive::{reoffer_revived_joins, restore_revived_frontier};
-pub use run_ref::{run_dir_of, run_playbook_ref, run_profile_origin};
+pub use run_ref::{playbook_ref_of, run_dir_of, run_playbook_ref, run_profile_origin};
 use supervisor::*;
 pub use supervisor::{SUPERVISOR_BILLING_HOLD, SupervisorSpawn, spawn_supervisor_agent};
 
-/// A one-line, machine-facing detail extracted from a failed finish-answer
-/// attempt's last output, for the `RunError` anomaly reason. Empty output (a
-/// bare spawn/timeout failure with no body) collapses to a fixed phrase so the
-/// reason never renders a dangling `()`.
-fn failure_detail(out: &str) -> String {
+/// A one-line, machine-facing detail extracted from a failed node's last
+/// output, for the `RunError` reason. Empty output (a bare spawn or timeout
+/// failure with no body) collapses to `empty`, a fixed phrase, so the reason
+/// never renders a dangling `()`.
+fn failure_detail(out: &str, empty: &str) -> String {
     let trimmed = out.trim();
     if trimmed.is_empty() {
-        return "no agent output".to_string();
+        return empty.to_string();
     }
     let first_line = trimmed.lines().next().unwrap_or(trimmed);
     let capped: String = first_line.chars().take(200).collect();
@@ -188,14 +189,14 @@ fn journal_policy_route(log: &mut EventLog, from: &str, to: &str) -> Result<(), 
     Ok(())
 }
 
-/// Ends the run on a failure the playbook declared fatal (`defaults.on_failure:
-/// stop`, spec 2026-07-26): the node reported a failure and no outgoing edge
-/// takes it.
+/// Ends the run on a failure nothing takes (spec 2026-07-26, and the failure
+/// gate rule): the node reported a failure, no outgoing edge takes it and no
+/// `defaults.on_failure` handler applies, whether the policy is `route` (the
+/// default) or `stop`.
 ///
-/// The reason is the node's own output rather than an engine phrase, which is
-/// the difference between this and the `route` policy's error: the author asked
-/// for this stop, so what the run report has to explain is what the node said,
-/// not that an edge is missing.
+/// The reason is the node's own output rather than an engine phrase: what the
+/// run report has to explain is what the node said, not that an edge is
+/// missing.
 ///
 /// Frontier heads that will now never run are journaled as cancelled, the way a
 /// winning `any` join cancels its siblings; otherwise the run report leaves them
@@ -206,7 +207,15 @@ fn stop_on_unhandled_failure(
     output: &str,
     frontier: &mut Vec<String>,
 ) -> Result<RunStatus, EngineError> {
-    stop_with_reason(log, node, failure_detail(output), frontier)
+    stop_with_reason(log, node, failure_detail(output, "no output"), frontier)
+}
+
+/// Writes the routing record of `node`, whose failure stops the run before
+/// `advance_frontier` would write it, so "why it did not run" reads an
+/// observed `failure_held` for an edge the failure held.
+fn record_stopped_route(log: &EventLog, playbook: &Playbook, node: &str, state: &RunState) {
+    let evaluation = parallel::evaluate_live_route(playbook, node, state);
+    crate::diagnostics::route::record_decision(log, playbook, node, state, &evaluation);
 }
 
 /// Why a run stops at `node`, which ended `status` with `output` and from
@@ -727,6 +736,10 @@ fn drive_inner(
     // dedicated driver of the child. The guard removes the claim on every
     // exit path.
     let mut driver_claim = crate::driver::DriveClaim::claim(run_dir, cfg.parent_run.as_deref());
+    // The nodes of the executed definition whose failure may hold an edge:
+    // the event log follows their failed finish with the guard naming
+    // `failure_held` (a patch sets them again for its definition).
+    log.set_failure_hold(parallel::may_hold_nodes(&playbook));
     // A run that declares a list skip and journaled no set when a drive
     // begins (a queued run paused before its turn, a crash before the set
     // write, a resume from a named node) records its sets now, before any
@@ -906,6 +919,28 @@ fn drive_inner(
             )?
         }
         _ => restore_frontier(&playbook, &entry_state, &current, &mut frontier),
+    }
+    // A failure an earlier drive journaled and never took (a batch member
+    // that failed beside a sibling the crash or a pause cut short) gets its
+    // tail now, before anything runs, and the failed member does not run
+    // again whichever node the plan put first. A supervised run parks on a
+    // failure instead.
+    let failed_before = entry_state
+        .nodes
+        .values()
+        .any(|s| matches!(s, NodeStatus::Failed | NodeStatus::TimedOut));
+    if failed_before
+        && !mode.parks_on_failure()
+        && let Some(outcome) = owed_failure::settle(
+            &playbook,
+            run_dir,
+            log,
+            start_mode == StartMode::Rerun,
+            &mut current,
+            &mut frontier,
+        )?
+    {
+        return Ok(RunResult { run_id, outcome });
     }
     let max_steps = 10_000usize;
     // A counter of condition-node executions for the runtime max_loops check:
@@ -1319,7 +1354,7 @@ fn drive_inner(
                         reason: format!(
                             "finish answer composition failed ({}); \
                              fell back to a generated closing message",
-                            failure_detail(&out)
+                            failure_detail(&out, "no agent output")
                         ),
                     })?;
                     fallback_finish_answer(&current)
@@ -2352,9 +2387,14 @@ fn drive_inner(
                         })
                     })
                     .collect();
-                if playbook.defaults.on_failure == FailurePolicy::Stop
-                    && let Some((node, _, out)) = unhandled.first()
+                // The first unhandled member without a handler stops the run
+                // (`route`, the default, and `stop` alike), before any policy
+                // hop: the queued branches are cancelled, never outliving it.
+                if let Some((node, _, out)) = unhandled
+                    .iter()
+                    .find(|(n, _, _)| playbook.defaults.on_failure.target_for(n).is_none())
                 {
+                    record_stopped_route(log, &playbook, node, &state_now);
                     return Ok(RunResult {
                         run_id,
                         outcome: stop_on_unhandled_failure(log, node, out, &mut frontier)?,
@@ -4131,10 +4171,13 @@ fn drive_inner(
                 .is_some_and(fork::ForkFailure::fails_fast)
             && matches!(status, NodeStatus::Failed | NodeStatus::TimedOut)
         {
-            // A declared stop fires even when another branch is still in the
-            // frontier: a failure the author called fatal must not be outlived
-            // by a sibling and reported as success.
-            if playbook.defaults.on_failure == FailurePolicy::Stop {
+            // Without a handler (`route`, the default, or `stop`, or the
+            // handler's own failure) the run stops at the node, even when
+            // another branch is still in the frontier: a failure nothing
+            // takes must not be outlived by a sibling and reported as
+            // success, and an unconditional edge does not carry it.
+            if playbook.defaults.on_failure.target_for(&current).is_none() {
+                record_stopped_route(log, &playbook, &current, &state_now);
                 return Ok(RunResult {
                     run_id,
                     outcome: stop_on_unhandled_failure(log, &current, &output, &mut frontier)?,
@@ -4162,8 +4205,9 @@ fn drive_inner(
         if frontier.is_empty() && status != NodeStatus::Succeeded {
             // Branch completed with no ready successors and no other active
             // branches: dead-end (or unready join with no chance) - not finish.
-            // A failure nothing routes keeps its reason as it always read
-            // (the declared failure policy's contract).
+            // A failure nothing routes stopped above; a failed node reaches
+            // this only when a `fail_fast` fork's settle or a join that is not
+            // ready leaves nothing to run.
             return Err(EngineError::Invalid(format!(
                 "node `{current}` has no outgoing edge and is not finish"
             )));

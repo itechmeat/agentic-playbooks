@@ -618,6 +618,8 @@ export const resumeRun = (
     launchNonce?: string
     /** Start a deferred retry now (of `node`, or every waiting one). */
     retryNow?: { node?: string }
+    /** Re-run from this node (a failed run's repair names its node). */
+    fromNode?: string
   } = {},
 ) =>
   requestJson<{
@@ -642,6 +644,7 @@ export const resumeRun = (
       ...(opts.retryNow
         ? { retry_now: true, ...(opts.retryNow.node ? { node: opts.retryNow.node } : {}) }
         : {}),
+      ...(opts.fromNode ? { from_node: opts.fromNode } : {}),
     }),
   })
 

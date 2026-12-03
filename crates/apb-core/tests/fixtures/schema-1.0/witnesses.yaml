@@ -2694,3 +2694,21 @@ nodes:
 edges:
   - { from: start, to: act }
   - { from: act, to: done }
+# apb-freeze-document: witness/V350
+# apb-witness-kind: playbook
+# apb-witness-expects: V350 warning
+schema: 2
+id: w-v350
+name: W V350
+version: 1.0.0
+defaults:
+  profile: apb-main
+nodes:
+  - { id: start, type: start }
+  - { id: check, type: script, script: scripts/check.sh, runner: sh }
+  - { id: act, type: agent_task, prompt: p, expected_duration: 5m }
+  - { id: done, type: finish, outcome: success }
+edges:
+  - { from: start, to: check }
+  - { from: check, to: act }
+  - { from: act, to: done }

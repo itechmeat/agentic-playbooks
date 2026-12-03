@@ -20,6 +20,7 @@
 
 use serde::Serialize;
 
+use super::args::{choice, given, optional, supplied};
 use super::deadlines::{self, Clock};
 use super::observation::Observation;
 use super::types::{
@@ -44,6 +45,9 @@ enum Kind {
     Resume,
     RetryWait,
     Intent,
+    /// The repair of a failed run: after a send nobody knows went out (a
+    /// rerun before it is settled may send again), before the report.
+    Repair,
     Report,
 }
 
@@ -228,7 +232,7 @@ fn child_node(obs: &Observation, run_id: &str) -> Option<String> {
 }
 
 /// The actions of a run that ended: resolving each send nobody can tell
-/// went out, and reading the report.
+/// went out, repairing a failed run, and reading the report.
 fn finished(obs: &Observation, out: &mut Vec<Wait>) {
     for intent in &obs.open_intents {
         out.push(Wait {
@@ -258,6 +262,21 @@ fn finished(obs: &Observation, out: &mut Vec<Wait>) {
                 reason: intent.resolve_reason(),
             },
         });
+    }
+    // The actions read no output and no params.
+    if let Some(repair) = obs.view.repair_with(&obs.run_dir, |_| String::new()) {
+        for (seq, action) in super::repair::actions(&obs.run_id, &repair)
+            .into_iter()
+            .enumerate()
+        {
+            out.push(Wait {
+                kind: Kind::Repair,
+                seq: seq as u64,
+                run_order: 0,
+                needs_someone: false,
+                action,
+            });
+        }
     }
     out.push(Wait {
         kind: Kind::Report,
@@ -824,42 +843,6 @@ fn everyone() -> Vec<Principal> {
         Principal::Host,
         Principal::Supervisor,
     ]
-}
-
-fn given(name: &str, value: &str) -> ActionArg {
-    ActionArg {
-        name: name.into(),
-        value: ArgValue::Given {
-            value: value.into(),
-        },
-        required: true,
-    }
-}
-
-fn choice(name: &str, options: &[&str], default: Option<&str>) -> ActionArg {
-    ActionArg {
-        name: name.into(),
-        value: ArgValue::Choice {
-            options: options.iter().map(|o| o.to_string()).collect(),
-            default: default.map(str::to_string),
-        },
-        required: true,
-    }
-}
-
-fn supplied(name: &str, hint: &str) -> ActionArg {
-    ActionArg {
-        name: name.into(),
-        value: ArgValue::Supplied { hint: hint.into() },
-        required: true,
-    }
-}
-
-fn optional(name: &str, hint: &str) -> ActionArg {
-    ActionArg {
-        required: false,
-        ..supplied(name, hint)
-    }
 }
 
 /// The reason of a `human_review` gate's action: that it waits, the

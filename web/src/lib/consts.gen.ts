@@ -13,7 +13,7 @@ export type NodeType = (typeof NODE_TYPES)[number]
 export const DEFAULT_REVIEW_OPTIONS = ['approve', 'reject'] as const
 
 /** Every next-action code a run surface may carry. */
-export const ACTION_CODES = ['answer_question', 'decide_review', 'decide_publish', 'submit_host_task', 'supervisor_retry_node', 'supervisor_continue_from', 'supervisor_abort', 'resume_run', 'resume_with_budget', 'retry_now', 'resolve_intent', 'wait_again', 'read_report'] as const
+export const ACTION_CODES = ['answer_question', 'decide_review', 'decide_publish', 'submit_host_task', 'supervisor_retry_node', 'supervisor_continue_from', 'supervisor_abort', 'resume_run', 'resume_with_budget', 'retry_now', 'resolve_intent', 'wait_again', 'patch_playbook', 'rerun_from_run', 'read_report'] as const
 
 /** Every start-action code a refused start may carry. */
 export const START_ACTION_CODES = ['confirm_irreversible_start', 'fix_requirement', 'acknowledge_untrusted', 'confirm_launch', 'launch_by_person'] as const
@@ -119,7 +119,7 @@ export const APPROVAL_REFUSAL_TEXTS = { approval_missing: "The gate has no appro
 export const EXPLAIN_CLASSES = ['observed', 'inferred', 'unknown'] as const
 
 /** Every code of a "why it did not run" statement. */
-export const NOT_RUN_CODES = ['source_not_executed', 'routed_elsewhere', 'condition_not_matched', 'budget_spent', 'loop_exhausted', 'no_failure_to_route', 'failure_routed_elsewhere', 'delivered_not_executed', 'run_ended_first', 'cancelled_by_race', 'unreachable', 'no_input_delivered', 'run_not_finished', 'definition_unknown', 'duplicate_pair_before_edges', 'old_loop_round', 'output_clipped', 'open_execution', 'routing_not_recorded', 'cannot_tell'] as const
+export const NOT_RUN_CODES = ['source_not_executed', 'routed_elsewhere', 'condition_not_matched', 'budget_spent', 'loop_exhausted', 'no_failure_to_route', 'failure_routed_elsewhere', 'delivered_not_executed', 'run_ended_first', 'cancelled_by_race', 'unreachable', 'no_input_delivered', 'run_not_finished', 'definition_unknown', 'duplicate_pair_before_edges', 'old_loop_round', 'output_clipped', 'open_execution', 'routing_not_recorded', 'cannot_tell', 'failure_held'] as const
 
 /** Every close reason of a chain step; a reason outside it shows as `other` unless it is a slug. */
 export const CLOSE_REASONS = ['failed', 'expired', 'timed_out', 'interrupted', 'cancelled', 'question_timeout', 'unstartable', 'superseded', 'check_rejected', 'protected_paths', 'quota', 'auth', 'budget', 'transient', 'agent_failed', 'routing', 'run_paused', 'run_aborted', 'supervisor_interrupted'] as const

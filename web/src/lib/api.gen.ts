@@ -549,7 +549,23 @@ requested_at: number,
  * server never returns a host task's prompt (`read_only`). Absent on a
  * task delivered whole.
  */
-prompt_withheld?: string, };
+prompt_withheld?: string, 
+/**
+ * The other nodes whose latest execution before the task was requested
+ * ended `failed` or `timed_out`, node and status only: a task is
+ * handed over unredacted, so no output text. Absent when none failed.
+ */
+failed_before?: Array<FailedBefore>, 
+/**
+ * [`FAILURE_NOTE`] whenever `failed_before` is not empty.
+ */
+failure_note?: string, };
+
+export type FailedBefore = { node: string, 
+/**
+ * `failed` or `timed_out`.
+ */
+status: string, };
 
 export type ReviewRecommendation = { 
 /**
@@ -1639,6 +1655,42 @@ export type StartedRunView = { run_id: string, playbook: string,
  * `project` or `global`: where its definition came from.
  */
 scope: string, node?: string, attempt?: number, };
+
+export type RepairView = { 
+/**
+ * The node the run failed at, `null` when none is named (a goal
+ * check, a drive error).
+ */
+node: string | null, 
+/**
+ * `failed` or `timed_out`; `null` with `node`.
+ */
+status: string | null, 
+/**
+ * The node's latest output, its last [`REPAIR_OUTPUT_MAX_BYTES`].
+ */
+output: string, output_clipped: boolean, 
+/**
+ * The sources of the latest traversals into the node: the steps whose
+ * output it received.
+ */
+fed_by: Array<string>, playbook_id: string, playbook_version: string, 
+/**
+ * `project` or `global`, the scope of the run's recorded definition;
+ * `unknown` when the run's journal does not read whole.
+ */
+scope: string, 
+/**
+ * The run's params, sensitive values redacted; `null` when the run's
+ * `run.yaml` does not read.
+ */
+params: { [key in string]: string } | null, 
+/**
+ * Whether the driver may patch the playbook (a project playbook whose
+ * id is not reserved for the playbooks apb ships, in a run that did
+ * not read external data).
+ */
+patchable: boolean, why_not?: string, };
 
 export type StartedRuns = { 
 /**
@@ -3109,6 +3161,12 @@ export type RunDetail = { run_id: string, playbook: string, version: string, run
  */
 failure_reason: string | null, 
 /**
+ * What the driver repairs a failed run from (failure-gate D6): the
+ * failed node, its status and output tail, the playbook and whether it
+ * can be patched; absent for any other end.
+ */
+repair?: RepairView, 
+/**
  * Whether a process really drives the run; null when nothing claims to.
  */
 driver_alive: boolean | null, 
@@ -3453,7 +3511,7 @@ approved_at_ms: number, };
 
 export type TrustRevoked = { revoked: Array<TrustEntry>, };
 
-export type ActionCode = "answer_question" | "decide_review" | "decide_publish" | "submit_host_task" | "supervisor_retry_node" | "supervisor_continue_from" | "supervisor_abort" | "resume_run" | "resume_with_budget" | "retry_now" | "resolve_intent" | "wait_again" | "read_report";
+export type ActionCode = "answer_question" | "decide_review" | "decide_publish" | "submit_host_task" | "supervisor_retry_node" | "supervisor_continue_from" | "supervisor_abort" | "resume_run" | "resume_with_budget" | "retry_now" | "resolve_intent" | "wait_again" | "patch_playbook" | "rerun_from_run" | "read_report";
 
 export type Principal = "person" | "operator" | "host" | "supervisor";
 
@@ -4606,7 +4664,7 @@ taken: boolean | null, label: string, };
 
 export type ExplainClass = "observed" | "inferred" | "unknown";
 
-export type NotRunCode = "source_not_executed" | "routed_elsewhere" | "condition_not_matched" | "budget_spent" | "loop_exhausted" | "no_failure_to_route" | "failure_routed_elsewhere" | "delivered_not_executed" | "run_ended_first" | "cancelled_by_race" | "unreachable" | "no_input_delivered" | "run_not_finished" | "definition_unknown" | "duplicate_pair_before_edges" | "old_loop_round" | "output_clipped" | "open_execution" | "routing_not_recorded" | "cannot_tell";
+export type NotRunCode = "source_not_executed" | "routed_elsewhere" | "condition_not_matched" | "budget_spent" | "loop_exhausted" | "no_failure_to_route" | "failure_routed_elsewhere" | "delivered_not_executed" | "run_ended_first" | "cancelled_by_race" | "unreachable" | "no_input_delivered" | "run_not_finished" | "definition_unknown" | "duplicate_pair_before_edges" | "old_loop_round" | "output_clipped" | "open_execution" | "routing_not_recorded" | "cannot_tell" | "failure_held";
 
 export type Entry = { "kind": "edge", edge: EdgeAddress, rendered: string, from: string, } | { "kind": "policy", policy: string, source: string | null, };
 
@@ -4753,7 +4811,7 @@ edge: string, rank: number,
 kind: string, 
 /**
  * `matched`, `not_matched`, `exhausted`, `not_reached`,
- * `judge_unavailable` or `shadowed`.
+ * `judge_unavailable`, `shadowed` or `failure_held`.
  */
 result: string, 
 /**

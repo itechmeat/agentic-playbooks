@@ -3083,6 +3083,16 @@ const MACHINE_CODES: &[(&str, &str, &str)] = &[
     ),
     (
         "mcp",
+        "patch_playbook",
+        "apb_engine::next_action::types::ActionCode::as_str",
+    ),
+    (
+        "mcp",
+        "rerun_from_run",
+        "apb_engine::next_action::types::ActionCode::as_str",
+    ),
+    (
+        "mcp",
         "read_report",
         "apb_engine::next_action::types::ActionCode::as_str",
     ),
@@ -3759,6 +3769,8 @@ const SCANNED_EXPRESSIONS: &[(&str, &str, &str, &[&str], &str)] = &[
             "retry_now",
             "resolve_intent",
             "wait_again",
+            "patch_playbook",
+            "rerun_from_run",
             "read_report",
         ],
         "ActionCode::ALL through as_str (checked against it below)",
@@ -4248,6 +4260,14 @@ const RESULT_VARIANTS: &[(&str, &str, Producer)] = &[
     ("run_wait", "driver_dead", run_wait_driver_dead),
     ("run_wait", "budget_paused", run_wait_budget_paused),
     ("run_wait", "timeout", run_wait_timeout),
+    // failure-gate D6 and D7: a failed run's repair, and a host task after
+    // an earlier failure the playbook routed.
+    ("run_wait", "finished_failed", run_wait_finished_failed),
+    (
+        "run_wait",
+        "needs_host_task_after_failure",
+        run_wait_needs_host_task_after_failure,
+    ),
     // supervisor_wait_event (5.2)
     ("supervisor_wait_event", "wake", sv_wait_wake),
     ("supervisor_wait_event", "timeout", sv_wait_timeout),
@@ -4263,6 +4283,7 @@ const RESULT_VARIANTS: &[(&str, &str, Producer)] = &[
     ("run_status", "at_review", run_status_at_review),
     ("run_status", "with_tasks", run_status_with_tasks),
     ("run_status", "finished", run_status_finished),
+    ("run_status", "failed", run_status_failed),
     // playbook_run (5.4)
     ("playbook_run", "started", playbook_run_started),
     ("playbook_run", "refused_trust", playbook_run_refused_trust),
@@ -4444,6 +4465,8 @@ const DOCUMENTED_VARIANTS: &[(&str, &[&str])] = &[
             "driver_dead",
             "budget_paused",
             "timeout",
+            "finished_failed",
+            "needs_host_task_after_failure",
         ],
     ),
     (
@@ -4458,7 +4481,7 @@ const DOCUMENTED_VARIANTS: &[(&str, &[&str])] = &[
     ),
     (
         "run_status",
-        &["running", "at_review", "with_tasks", "finished"],
+        &["running", "at_review", "with_tasks", "finished", "failed"],
     ),
     (
         "playbook_run",
@@ -5344,10 +5367,16 @@ fn seed_question_project(root: &Path) {
 /// Returns the run id and the task id.
 fn host_task_run(root: &Path) -> (String, String) {
     seed_project(root, "hostpb", PB_HOST);
+    host_task_run_of(root, "hostpb")
+}
+
+/// [`host_task_run`] over the seeded playbook `id`: its host-mode run and
+/// the first task it hands over.
+fn host_task_run_of(root: &Path, id: &str) -> (String, String) {
     seed_main_profile(root);
     let run_id = apb_engine::scheduler::run_background(
         root,
-        "hostpb",
+        id,
         None,
         apb_engine::RunOptions {
             execution: apb_core::execution::ExecutionRequest {
@@ -5514,6 +5543,105 @@ fn run_wait_finished() -> Result<super::CallToolResult, String> {
         return Err(format!("expected a finished wait, got {:?}", res.reason));
     }
     let out = crate::tools::run_wait_result(root, &run_id, &res).map_err(|e| e.to_string())?;
+    Ok(super::to_call_tool_result(Ok(out)))
+}
+
+/// A script gate that fails before a writer: the run stops at the gate.
+const PB_GATE: &str = r#"
+schema: 2
+id: gatepb
+name: Gate
+version: 1.0.0
+nodes:
+  - { id: start, type: start }
+  - { id: check, type: script, script: "scripts/check.sh", runner: sh }
+  - { id: write, type: script, script: "scripts/ok.sh", runner: sh }
+  - { id: done, type: finish, outcome: success }
+edges:
+  - { from: start, to: check }
+  - { from: check, to: write }
+  - { from: write, to: done }
+"#;
+
+/// A failed script whose failure `defaults.on_failure` routes to a handler
+/// agent step, run in host mode: the handler's task names the failure.
+const PB_HOST_FAIL: &str = r#"
+schema: 2
+id: hostfail
+name: Host failure
+version: 1.0.0
+defaults: { profile: main, on_failure: report }
+nodes:
+  - { id: start, type: start }
+  - { id: check, type: script, script: "scripts/check.sh", runner: sh }
+  - { id: report, type: agent_task, prompt: "Report the failure" }
+  - { id: done, type: finish, outcome: success }
+  - { id: lost, type: finish, outcome: failure }
+edges:
+  - { from: start, to: check }
+  - { from: check, to: done }
+  - { from: report, to: lost }
+"#;
+
+const GATE_SCRIPTS: [(&str, &str); 2] = [
+    ("check.sh", "echo 'gate refused'\nexit 1\n"),
+    ("ok.sh", "echo ok\n"),
+];
+
+/// A project whose gate run ended failed at its held edge.
+fn failed_gate_run(root: &Path) -> Result<String, String> {
+    seed_scripts(root, "gatepb", PB_GATE, &GATE_SCRIPTS);
+    let res = apb_engine::run(root, "gatepb", None, apb_engine::RunOptions::default())
+        .map_err(|e| e.to_string())?;
+    match res.outcome {
+        apb_engine::state::RunStatus::Failed => Ok(res.run_id),
+        other => Err(format!("expected a failed run, got {other:?}")),
+    }
+}
+
+fn with_repair(out: Value) -> Result<super::CallToolResult, String> {
+    if out.get("repair").is_none() {
+        return Err(format!("expected a repair object, got {out}"));
+    }
+    Ok(super::to_call_tool_result(Ok(out)))
+}
+
+fn run_wait_finished_failed() -> Result<super::CallToolResult, String> {
+    let _env = FreezeEnv::new();
+    let proj = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let root = proj.path();
+    let run_id = failed_gate_run(root)?;
+    let res = apb_engine::run_wait::wait_run(root, &run_id, Duration::from_secs(10))
+        .map_err(|e| e.to_string())?;
+    if res.reason != apb_engine::run_wait::WaitReason::Finished {
+        return Err(format!("expected a finished wait, got {:?}", res.reason));
+    }
+    with_repair(crate::tools::run_wait_result(root, &run_id, &res).map_err(|e| e.to_string())?)
+}
+
+fn run_status_failed() -> Result<super::CallToolResult, String> {
+    let _env = FreezeEnv::new();
+    let proj = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let root = proj.path();
+    let run_id = failed_gate_run(root)?;
+    with_repair(crate::tools::run_status(root, &run_id).map_err(|e| e.to_string())?)
+}
+
+fn run_wait_needs_host_task_after_failure() -> Result<super::CallToolResult, String> {
+    let _env = FreezeEnv::new();
+    let proj = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let root = proj.path();
+    seed_scripts(root, "hostfail", PB_HOST_FAIL, &GATE_SCRIPTS);
+    let (run_id, _) = host_task_run_of(root, "hostfail");
+    let res = apb_engine::run_wait::wait_run(root, &run_id, Duration::from_secs(10))
+        .map_err(|e| e.to_string())?;
+    if res.needs != Some(apb_engine::run_wait::NeedsInput::HostTask) {
+        return Err(format!("expected a host_task wait, got {:?}", res.needs));
+    }
+    let out = crate::tools::run_wait_result(root, &run_id, &res).map_err(|e| e.to_string())?;
+    if out["pending_tasks"][0]["failed_before"].is_null() {
+        return Err(format!("expected the earlier failure, got {out}"));
+    }
     Ok(super::to_call_tool_result(Ok(out)))
 }
 

@@ -1,6 +1,6 @@
 schema: 1
 id: investigation-fails
-title: The investigation fails on every attempt; the report still runs and the run ends failed
+title: The investigation fails on every attempt; the run stops there failed and the report does not run
 instruction: "Answer it from the code."
 params: { question: "Does the export stream its rows?" }
 answers:
@@ -14,14 +14,10 @@ answers:
       attempts:
         - { status: failed, failure_kind: agent, output: "the sources could not be read" }
         - { status: failed, failure_kind: agent, output: "the sources could not be read" }
-  report:
-    - visit: 1
-      attempts:
-        - { status: succeeded, output: "RESEARCH REPORT: not settled, the investigation failed." }
 expect:
-  # The edge into the report is unconditional, so the report runs, but a
-  # success finish reached past an unhandled failure ends the run failed.
+  # The edge into the report is unconditional and does not carry a
+  # failure: the run stops at the investigation, failed, and the report
+  # never runs on a failed input.
   run: { outcome: [failed] }
-  finish: report
-  route: { path: [start, frame, investigate, report] }
+  route: { path: [start, frame, investigate] }
   status: { investigate: failed }

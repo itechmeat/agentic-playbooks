@@ -265,7 +265,8 @@ impl Values<'_> {
 }
 
 /// The command line of `action`, with the values the caller `chose`; `None`
-/// for an action the CLI has no command for (the supervisor's).
+/// for an action the CLI has no command for (the supervisor's, and a patch
+/// of a playbook).
 pub fn render(action: &NextAction, chosen: &BTreeMap<String, String>) -> Option<CliCommand> {
     let v = Values { action, chosen };
     let run = Some(action.run_id.clone());
@@ -308,7 +309,18 @@ pub fn render(action: &NextAction, chosen: &BTreeMap<String, String>) -> Option<
         }
         ActionCode::ResumeRun => {
             b = Builder::new(&["resume"]);
+            let from_node = v.get("from_node", &mut b);
+            b.option("from-node", from_node);
             b.positional(run);
+        }
+        ActionCode::RerunFromRun => {
+            b = Builder::new(&["run"]);
+            let scope = v.get("scope", &mut b);
+            b.option("scope", scope);
+            let continued_from = v.get("continued_from", &mut b);
+            b.option("continued-from", continued_from);
+            let id = v.get("id", &mut b);
+            b.positional(id);
         }
         ActionCode::ResumeWithBudget => {
             b = Builder::new(&["resume"]);
@@ -337,9 +349,12 @@ pub fn render(action: &NextAction, chosen: &BTreeMap<String, String>) -> Option<
             b = Builder::new(&["runs"]);
             b.positional(run);
         }
+        // The CLI has no update of a playbook: the patch is MCP
+        // `playbook_update` or the dashboard's editor.
         ActionCode::SupervisorRetryNode
         | ActionCode::SupervisorContinueFrom
-        | ActionCode::SupervisorAbort => return None,
+        | ActionCode::SupervisorAbort
+        | ActionCode::PatchPlaybook => return None,
     }
     Some(b.finish())
 }

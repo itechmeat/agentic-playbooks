@@ -30,6 +30,9 @@ use crate::next_action::{Observation, RunActions};
 use crate::run_view::read_events;
 use crate::state::RunStatus;
 
+pub mod clip;
+pub use clip::clip_tail;
+
 /// How often the waits re-read the run. A file read, not a model call.
 pub const WAIT_POLL: Duration = Duration::from_millis(200);
 
@@ -561,27 +564,6 @@ fn resolve(root: &Path, run_id: &str) -> Result<std::path::PathBuf, EngineError>
         return Err(EngineError::NotFound(format!("run `{run_id}`")));
     }
     Ok(run_dir)
-}
-
-/// Keeps at most `max` bytes of `text`, preferring the tail (a failed
-/// process usually prints its error last) and cutting on a char boundary.
-/// Returns the kept text and whether anything was dropped.
-pub fn clip_tail(text: &str, max: usize) -> (String, bool) {
-    if text.len() <= max {
-        return (text.to_string(), false);
-    }
-    let mut start = text.len() - max;
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    (
-        format!(
-            "[... {} earlier bytes omitted ...]\n{}",
-            start,
-            &text[start..]
-        ),
-        true,
-    )
 }
 
 #[cfg(test)]

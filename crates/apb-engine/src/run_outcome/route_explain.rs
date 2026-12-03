@@ -79,10 +79,16 @@ pub enum NotRunCode {
     OpenExecution,
     RoutingNotRecorded,
     CannotTell,
+    /// Its source failed, and an unconditional edge does not carry a failure.
+    FailureHeld,
 }
 
+/// The detail of a [`NotRunCode::FailureHeld`] statement.
+const FAILURE_HELD_DETAIL: &str =
+    "its source failed, and an unconditional edge does not carry a failure";
+
 impl NotRunCode {
-    pub const ALL: [NotRunCode; 20] = [
+    pub const ALL: [NotRunCode; 21] = [
         NotRunCode::SourceNotExecuted,
         NotRunCode::RoutedElsewhere,
         NotRunCode::ConditionNotMatched,
@@ -103,6 +109,7 @@ impl NotRunCode {
         NotRunCode::OpenExecution,
         NotRunCode::RoutingNotRecorded,
         NotRunCode::CannotTell,
+        NotRunCode::FailureHeld,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -127,6 +134,7 @@ impl NotRunCode {
             NotRunCode::OpenExecution => "open_execution",
             NotRunCode::RoutingNotRecorded => "routing_not_recorded",
             NotRunCode::CannotTell => "cannot_tell",
+            NotRunCode::FailureHeld => "failure_held",
         }
     }
 
@@ -439,6 +447,21 @@ fn execution_fact(
             format!("the routing of `{source}` is not established"),
         );
     }
+    // A held edge whose failure went to a handler is still held: its own
+    // recorded check is read before the policy summary.
+    if ep.diagnostic.map(|i| &ev.routes[i]).is_some_and(|d| {
+        d.checks
+            .iter()
+            .any(|c| c.edge == rendered && c.result == "failure_held")
+    }) {
+        return fact(
+            seg,
+            entry,
+            Observed,
+            NotRunCode::FailureHeld,
+            FAILURE_HELD_DETAIL.into(),
+        );
+    }
     if let Some(h) = &ep.policy_to {
         return fact(
             seg,
@@ -562,6 +585,7 @@ fn infer(
             "its condition does not match the recorded state",
         ),
         CheckResult::Exhausted => (NotRunCode::BudgetSpent, "its max_traversals was spent"),
+        CheckResult::FailureHeld => (NotRunCode::FailureHeld, FAILURE_HELD_DETAIL),
         _ => return None,
     };
     Some(fact(

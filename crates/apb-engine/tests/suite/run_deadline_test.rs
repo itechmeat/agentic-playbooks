@@ -481,7 +481,8 @@ fn a_parked_child_ends_with_its_parent() {
 }
 
 /// A real child (its run config names the parent) quota-pauses and hands
-/// its node back; the parent drives on into a gate and waits there, live.
+/// its node back; the parent drives on into a gate (a pair of status edges
+/// carries the node's failure on purpose) and waits there, live.
 /// The child's liveness follows that live parent, yet nothing drives the
 /// child: the parent's deadline ends it too, instead of posting an abort
 /// nobody applies.
@@ -493,7 +494,7 @@ fn a_parked_child_of_a_live_parent_ends_at_the_parents_deadline() {
     let root = dir.path();
     let child_yaml = "schema: 1\nid: qchild\nname: Q\nversion: 1.0.0\ndefaults:\n  profile: main\nnodes:\n  - { id: start, type: start }\n  - { id: work, type: agent_task, prompt: \"do\" }\n  - { id: done, type: finish, outcome: success }\nedges:\n  - { from: start, to: work }\n  - { from: work, to: done }\n";
     seed(root, "qchild", child_yaml, &[]);
-    let parent_yaml = "schema: 2\nid: lp\nname: LP\nversion: 1.0.0\nnodes:\n  - { id: start, type: start }\n  - { id: sub, type: playbook, playbook: qchild }\n  - { id: gate, type: human_review, title: Wait }\n  - { id: done, type: finish, outcome: success }\nedges:\n  - { from: start, to: sub }\n  - { from: sub, to: gate }\n  - { from: gate, to: done }\n";
+    let parent_yaml = "schema: 2\nid: lp\nname: LP\nversion: 1.0.0\nnodes:\n  - { id: start, type: start }\n  - { id: sub, type: playbook, playbook: qchild }\n  - { id: gate, type: human_review, title: Wait }\n  - { id: done, type: finish, outcome: success }\nedges:\n  - { from: start, to: sub }\n  - { from: sub, to: gate, condition: { type: node_status, node: sub, equals: success } }\n  - { from: sub, to: gate, condition: { type: node_status, node: sub, equals: failure } }\n  - { from: gate, to: done }\n";
     seed(root, "lp", parent_yaml, &[]);
     let agent = root.join("agent.sh");
     common::write_sync(

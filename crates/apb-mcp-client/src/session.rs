@@ -1734,10 +1734,15 @@ mod tests {
         let stub = StubServer::write(tmp.path(), StubEra::Modern).unwrap();
         stub.set_call_half_line(Some("{\"jsonrpc\":\"2.0\",\"id\":1"))
             .unwrap();
-        // The rest of the line the reader held: one read of the drain is
-        // 16 KiB, so the line ends in the first read and the log line
-        // comes in the second.
-        let mut rest = vec![b'x'; 16 * 1024 - 1];
+        // The rest of the line the reader held. Nothing reads the pipe
+        // until the server is reaped, so what it writes at end of input
+        // must fit the smallest pipe a busy machine hands out (a page or
+        // two, once the user's pipe pages pass the kernel's soft limit,
+        // `fs.pipe-user-pages-soft`), or the server
+        // blocks and the close kills it before it logs. The rest spanning
+        // a whole read of the drain is
+        // `the_drain_carries_a_partial_line_across_its_reads`.
+        let mut rest = vec![b'x'; 512];
         rest.push(b'\n');
         stub.set_eof_bytes(&rest).unwrap();
         stub.set_eof_log(Some("LOGSECRET-7 one log line")).unwrap();
@@ -1844,6 +1849,34 @@ mod tests {
             reader.read_to_end(&mut sink).await.expect("the lines read");
         });
         tap
+    }
+
+    /// The reader died holding half a line, and the rest of it fills the
+    /// drain's first read exactly: the line ends there, and the log line in
+    /// the second read is the one line counted.
+    #[test]
+    fn the_drain_carries_a_partial_line_across_its_reads() {
+        use tokio::io::AsyncReadExt as _;
+        let tap = LineTap::new();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let half = b"{\"jsonrpc\":\"2.0\",\"id\":1".to_vec();
+                let mut reader = tap.reader(std::io::Cursor::new(half));
+                let mut sink = Vec::new();
+                let _ = reader.read_to_end(&mut sink).await;
+            });
+        assert!(tap.partial_line(), "the reader holds the half line");
+        let mut bytes = vec![b'x'; 16 * 1024 - 1];
+        bytes.push(b'\n');
+        bytes.extend_from_slice(b"LOGSECRET-7 one log line\n");
+        drain_over(&bytes, &tap);
+        assert_eq!(
+            tap.dropped(),
+            1,
+            "the log line is counted once, the half line not at all"
+        );
     }
 
     /// An overlong line, its newline and one log line in the same read:

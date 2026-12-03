@@ -534,6 +534,7 @@ pub fn run_status_as(root: &Path, run_id: &str, caller: ActionCaller) -> Result<
         &dir,
         &view.readout(&dir),
         ListItems::NeedingALook,
+        &redaction,
     );
     add_trial_and_grades(&mut out, &view, &dir);
     super::budget::add_run_blocks(&mut out, &dir, &view);
@@ -622,9 +623,15 @@ fn add_outcome_blocks(
     dir: &Path,
     readout: &apb_engine::run_outcome::RunReadout,
     list_items: ListItems,
+    redaction: &apb_engine::run_redact::WorkspaceRedaction,
 ) {
     if let Some(goal) = &readout.goal {
         out["goal"] = json!(goal);
+    }
+    // What the driver repairs a failed run from (failure-gate D6); absent
+    // for any other end.
+    if let Some(repair) = view.repair(dir, &redaction.run_dir(dir)) {
+        out["repair"] = json!(repair);
     }
     // The declared run outputs projected from the journal; absent for a
     // playbook that declares none.
@@ -912,6 +919,11 @@ pub fn run_wait_result_as(
         *counts.entry(s).or_default() += 1;
     }
     let next = match res.reason {
+        // A failed run is the driver's to repair: the duty, beside the
+        // repair actions that lead `next_actions`.
+        WaitReason::Finished if res.status == apb_engine::state::RunStatus::Failed => {
+            apb_engine::host_task::DRIVER_REPAIR_CONTRACT
+        }
         WaitReason::Finished => {
             "done: the run is over; call run_report only if you need the details"
         }
@@ -1008,6 +1020,8 @@ pub fn run_wait_result_as(
                 .unwrap_or(Value::Null),
         ),
         ("failure_reason", json!(view.failure_reason())),
+        // What the driver repairs a failed run from (failure-gate D6).
+        ("repair", json!(view.repair(&dir, &redaction.run_dir(&dir)))),
         (
             "answer",
             json!(apb_engine::progress::run_answer(&dir, &view.events)),
@@ -1073,7 +1087,8 @@ pub fn run_report_as(root: &Path, run_id: &str, caller: ActionCaller) -> Result<
         "answer": answer,
     });
     add_journal_extras(&mut base, &view);
-    add_outcome_blocks(&mut base, &view, &dir, &readout, ListItems::All);
+    let redaction = apb_engine::run_redact::WorkspaceRedaction::new(root);
+    add_outcome_blocks(&mut base, &view, &dir, &readout, ListItems::All, &redaction);
     add_launch(&mut base, &dir);
 
     // duration_table is always present (empty when there is no snapshot), as
@@ -1101,7 +1116,6 @@ pub fn run_report_as(root: &Path, run_id: &str, caller: ActionCaller) -> Result<
         );
     }
     super::notify::add_run_block(&mut base, &dir, events);
-    let redaction = apb_engine::run_redact::WorkspaceRedaction::new(root);
     // The route: what the journal proves about every node and edge, judge
     // answers and why nodes did not run, through the run's redactor before
     // anything is clipped.

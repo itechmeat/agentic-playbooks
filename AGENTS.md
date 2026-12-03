@@ -26,7 +26,8 @@ engine, mcp, and core <- mcp-client <- engine. Do not introduce import cycles
   `Playbook::from_yaml`; a node's `results:` entries are `ResultDecl`), validator (`validate/`, codes V01+ with
   `validate/codes.rs` the registry of every active code (`CODES`, with the severities it may be reported
   at, and `RETIRED_CODES`, a retired code keeps its number) and its freeze test, one module per
-  rule family: `graph`, `nodes`, `connectors`, `templates`, `node_io` for
+  rule family: `graph` (with V350, a script gate whose failure stops the
+  run since its unconditional edges do not carry it), `nodes`, `connectors`, `templates`, `node_io` for
   `continue_session`, declared output fields, node `workdir`, the run
   `worktree` and `cache.key`, `baseline` for V62-V67, `list` for the list
   rules V85-V89 and V93-V95, V283, V288 and V289, `inbox_wait` for inbox wait rules V284-V287, `budget` for V96-V98, `params` for the secret
@@ -41,6 +42,8 @@ engine, mcp, and core <- mcp-client <- engine. Do not introduce import cycles
   engine site), `publish` for a `publish` node and `publish_only`
   V116-V120 and a publish from a read-only node V140, `edges` for edge ids, pairs and judge values V121-V125 and the one `output_field` comparator V169, `review` for the routes out of a `human_review` (`review_routes`, `review_takes`) with V136 a decision only bounded edges route, V144 a `review_status` edge no decision matches and V145 an option no edge carries, `review_form` for the form of a `human_review` (a malformed `max_scope` V243, `fields` V244, `show` V245, a required field without a default on a gate the engine may decide V246, a default over untrusted text V247), `retry` for `retry_delay` V126-V130 and the stall exit V174-V175 (`stall_after` on a node or `defaults`), `outputs` for the run `outputs:` block V131-V135, `read_only` for a node's `read_only` V137-V139, `unattended` for a gate's `unattended` outcome V141-V143 with the walk the run rechecks (`unattended_decide_refusal`), `results` for a node's `results:` declaration V152-V154 (kinds, the path grammar, the cap) with `snapshotted_nodes`, the nodes whose executions take a snapshot (also every node an `approves`, a `requires_approval` or an `evidence.from` names), `approval` for a gate's `approves`, a node's `requires_approval` and `person_only` V155-V158, `evidence` for an `agent_task`'s `evidence:` block V159, `guarded` for the features a run guard names (`GuardedFeature`, `guarded_features` of a definition, a name this binary does not know refused by `parse`; `write_scope` names a definition with `writes` or `max_changed_files`; `list_pilot` names a definition whose list uses `pilot` or `stop_when`, `wait_park` one with a timer or inbox wait, `list_skip` one whose list uses `skip`, `eval_doubles` (never a definition
   feature) a doubled eval run, named from `run_provenance.eval_doubles`,
+  `failure_held` (never a definition feature) a run whose failed node held
+  an edge, written by the event log after that node's failed finish,
   the names in this declaration order), `output_types` for the typed output field contract V167-V168, `write_scope` for a declared write scope V170-V172, `deadline` for a run's `deadline` V200, `concurrency` for the `concurrency:` block V210 and V211, `health` for the `health:` block V212, `previous_success` for the `run.previous_success` grammar, the `when_none` block and V176; `nodes` also holds V68, ids that start with `@`
   are the engine's, V101, `audience` on a finish without a prompt, and
   V163, a `success_check` `scope` that names no glob or one that does not
@@ -280,7 +283,9 @@ one supervisor policy reader (`candidate/policy.rs`), the pure statistics
   shared by the validator and the engine (`graphutil.rs`, with
   `reachable_with_policies` the one reachability from the start and every
   failure policy handler that V07 and the run graph's "why it did not run"
-  share), the address of one
+  share, and `weighs_failure`, whether a target weighs a failure delivered
+  along an edge, the one predicate the routing's held edge and V350 share),
+  the address of one
   edge in one definition with its rank and check order (`edge_address.rs`,
   shared with the dashboard's port through
   `tests/fixtures/edge_addresses.json`), content/bundle digests
@@ -389,7 +394,11 @@ one supervisor policy reader (`candidate/policy.rs`), the pure statistics
   for a 401 or 403, `close` answering `Ended::NotStarted`. Knows nothing
   about runs, grants, pins or the send ledger.
 - `apb-engine` (package `agentic-playbooks-engine`) - execution. The drive loop (`scheduler.rs`) with its phases in
-  `scheduler/` (`entry` start, handoff and dead-attempt reaping, `control_apply`
+  `scheduler/` (`entry` start, handoff and dead-attempt reaping,
+  `owed_failure` the tail a drive gives, at its start, a failure an earlier
+  drive journaled and nothing took (a batch member's, before its batch
+  tail), the failed node never run again unless a person's `from_node`
+  names it, `control_apply`
   the control scan (a park applied only as the last entry of a pass at its
   own node, else discarded, also right behind the entry any exit of a pass
   ends at, and discarded when the run's event lock cannot be taken;
@@ -451,7 +460,10 @@ one supervisor policy reader (`candidate/policy.rs`), the pure statistics
   journaled on `run_provenance` and the patch refusal), the execution key
   that pairs attempts, files and sends by
   node and list item (`exec_key.rs`), the host task store behind `run_task_submit` and
-  `apb tasks` (`host_task.rs`), the baseline check's journal fold and its
+  `apb tasks` (`host_task.rs`, with a pending task's `failed_before` and
+  `failure_note`, and `driver_repair_contract!`, the driver's duty when a
+  run ends failed, which six tool descriptions and `apb wait` carry), the
+  baseline check's journal fold and its
   source reads (`baseline.rs`, `baseline/`: `read` a connector or script,
   `project` the project's commands), the publish step (`publish/`: `pin`
   the remote fixed before the first acting node, `plan` the read-only plan
@@ -567,7 +579,9 @@ one supervisor policy reader (`candidate/policy.rs`), the pure statistics
   `chain_of` and the `start_chain_too_deep` bound, called from
   `gate::launch::decide` for a run step's new start only;
   `run_view/started.rs` the starter and the reverse links read from the
-  new runs' records, bounded at 500 run directories),
+  new runs' records, bounded at 500 run directories;
+  `run_view/repair.rs` the `RepairView` of a run that ended failed and
+  `failed_node`),
   the concurrency key (`concurrency.rs`: the run check `checked_run` every
   stored run name goes through, the owner lock of a provisional claim,
   `heal`, `admit` in one recoverable transaction, the stops posted outside
@@ -681,7 +695,9 @@ one supervisor policy reader (`candidate/policy.rs`), the pure statistics
   entering read-only mode with the decision client's request ban
   (`read_only.rs`), next actions (`next_action/`: `observation` one read of
   a run and its live children, `verdict` the waits and the one stop
-  verdict, `deadlines` on the paused-interval clock, `types` the action
+  verdict, `repair` the repair actions of a failed run (`patch_playbook`,
+  `rerun_from_run`, `resume_run` with `from_node`), `deadlines` on the
+  paused-interval clock, `types` the action
   shapes, `command` the one command-line renderer every surface prints,
   `unattended` what an unattended run would do at each wait (the
   `unattended` field of every next action), `caller_refusal` and
@@ -1776,6 +1792,20 @@ one supervisor policy reader (`candidate/policy.rs`), the pure statistics
   id, the item and the whole configured work) still matches as passed
   without running it. Host
   execution mode refuses list nodes at run start.
+- **A failure stops at the node** (spec
+  `docs/superpowers/specs/2026-12-03-failure-gate-design.md`): an
+  unconditional edge out of a node whose latest execution ended `failed` or
+  `timed_out` is held (`parallel::evaluate_route`, `CheckResult::FailureHeld`)
+  unless its target weighs the failure (`graphutil::weighs_failure`: an
+  explicit join, or a target whose own edges read the failed node); a hop an
+  older apb journaled along such an edge stays its decision. A failure no
+  edge, fork or named handler takes ends the run at the node with its output
+  as the reason (`route` stops like `stop`, also with branches queued); the
+  event log writes the run guard `failure_held` after such a node's failed
+  finish (`parallel::may_hold_nodes`, `EventLog::set_failure_hold`). A failed
+  run answers `repair` (`RunView::repair`; never `patchable` for a run that
+  read external data) and leads `next_actions` with the repair after any
+  open send.
 - Fan-in is a **join**: an explicit `join: all|any` on an incoming edge, or an
   implicit wait-for-all when an acyclic fan-in carries no `join` at all (a fan-in
   inside its own cycle stays first-arrival, else loops deadlock). An unreachable

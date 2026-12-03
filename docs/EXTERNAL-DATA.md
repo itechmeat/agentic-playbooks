@@ -47,6 +47,7 @@ surface shows the `+external` suffix inside a mode.
 | Corrections ledger | nothing is added |
 | Candidates | a waiting candidate is never taken (`candidate_skipped: external_data`), and a start that names the candidate's version is no trial |
 | Patch versions | a current-run patch makes a version that records the run (`external_data_run` in its provenance); it never becomes `current` or a candidate, and moving `current` to it, `apb version use` and an unflagged start refuse it |
+| Repair of a failed run | `repair.patchable` is false and `why_not` says a run that read external data does not steer a playbook change, so `next_actions` offer no `patch_playbook`; the rerun and the resume stay |
 | Forward patches, judge examples and run values, scenario captures | refused with `external_data_run` |
 | Statistics, estimates, quality comparisons, grade backfill, the retrospective baseline, `run.previous_success` | the run is skipped, and it never crowds earlier runs out of a capped window |
 | Decisions report and replay | the run is not read; the report counts it as `skipped_external` |

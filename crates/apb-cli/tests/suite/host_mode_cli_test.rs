@@ -226,6 +226,72 @@ fn apb_tasks_lists_and_submits_until_the_run_succeeds() {
     );
 }
 
+/// A failed script whose failure the playbook routes to a handler agent
+/// step: the handler's host task names the earlier failure.
+const ROUTED_FAILURE: &str = r#"
+schema: 2
+id: hm
+name: Host mode
+version: 1.0.0
+defaults:
+  profile: main
+  on_failure: report
+nodes:
+  - { id: start, type: start }
+  - { id: check, type: script, script: "scripts/check.sh", runner: sh }
+  - { id: report, type: agent_task, prompt: "Report the failure" }
+  - { id: done, type: finish, outcome: success }
+  - { id: lost, type: finish, outcome: failure }
+edges:
+  - { from: start, to: check }
+  - { from: check, to: done }
+  - { from: report, to: lost }
+"#;
+
+#[test]
+fn apb_tasks_names_an_earlier_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    seed_with(root, ROUTED_FAILURE);
+    let scripts = root.join(".apb/playbooks/hm/1.0.0/scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    fs::write(scripts.join("check.sh"), "echo 'gate refused'\nexit 1\n").unwrap();
+    let run_id = start_detached(root);
+    let _guard = crate::common::RunGuard::new(root, &run_id);
+    let report = task_of(root, &run_id, "report");
+    assert_eq!(
+        report["failed_before"],
+        json!([{ "node": "check", "status": "failed" }])
+    );
+    assert_eq!(report["failure_note"], apb_engine::host_task::FAILURE_NOTE);
+    for args in [
+        vec!["tasks", run_id.as_str()],
+        vec!["tasks", &run_id, "--full"],
+    ] {
+        let out = crate::common::apb_std()
+            .args(&args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("  failed before: node check (failed)"),
+            "{args:?}: {text}"
+        );
+        assert!(
+            text.contains(&format!("  note: {}", apb_engine::host_task::FAILURE_NOTE)),
+            "{args:?}: {text}"
+        );
+    }
+    submit(
+        root,
+        &run_id,
+        report["task_id"].as_str().unwrap(),
+        "reported",
+    );
+    assert_eq!(wait_outcome(root, &run_id), "failed");
+}
+
 #[test]
 fn apb_tasks_labels_a_fallback_hint_with_its_source_and_reason() {
     let dir = tempfile::tempdir().unwrap();

@@ -135,6 +135,24 @@ pub fn policy_handlers(playbook: &Playbook) -> Vec<&str> {
     out
 }
 
+/// Whether `target` weighs a failure of `failed` delivered along an edge into
+/// it: `target` is an explicit join (two or more incoming edges, one of which
+/// declares `join`), whose verdict weighs a delivered failure, or an edge out
+/// of `target` has a condition that reads `failed`, so its own routing
+/// decides on the failure. An unconditional edge carries a failure only into
+/// such a target (the failure gate rule of the engine's routing and of
+/// validator code V350).
+pub fn weighs_failure(playbook: &Playbook, target: &str, failed: &str) -> bool {
+    let incoming: Vec<_> = playbook.edges.iter().filter(|e| e.to == target).collect();
+    if incoming.len() >= 2 && incoming.iter().any(|e| e.join.is_some()) {
+        return true;
+    }
+    playbook
+        .edges
+        .iter()
+        .any(|e| e.from == target && e.condition.as_ref().is_some_and(|c| c.reads(failed)))
+}
+
 /// The strongly connected components of the node graph (iterative Tarjan).
 /// Every declared node appears in exactly one component; a component of one
 /// node is cyclic only when that node carries a self-loop edge.
@@ -371,5 +389,70 @@ edges:
         assert_eq!(reachable(&playbook(), &["done"]), set(&["done"]));
         // An unknown seed contributes itself and nothing else.
         assert_eq!(reachable(&playbook(), &["nope"]), set(&["nope"]));
+    }
+
+    /// `check` feeds `target`; `extra` lets a case add the target's own
+    /// edges or a second input.
+    fn gate(extra: &str) -> Playbook {
+        Playbook::from_yaml(&format!(
+            r#"
+schema: 1
+id: w
+name: W
+version: 1.0.0
+nodes:
+  - {{ id: start, type: start }}
+  - {{ id: check, type: prompt, prompt: "c" }}
+  - {{ id: other, type: prompt, prompt: "o" }}
+  - {{ id: target, type: prompt, prompt: "t" }}
+  - {{ id: done, type: finish, outcome: success }}
+  - {{ id: bad, type: finish, outcome: failure }}
+edges:
+  - {{ from: start, to: check }}
+  - {{ from: start, to: other }}
+  - {{ from: check, to: target }}
+{extra}
+"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn weighs_failure_is_true_for_an_explicit_join() {
+        let pb = gate("  - { from: other, to: target, join: all }\n  - { from: target, to: done }");
+        assert!(weighs_failure(&pb, "target", "check"));
+    }
+
+    #[test]
+    fn weighs_failure_is_false_for_an_implicit_fan_in() {
+        let pb = gate("  - { from: other, to: target }\n  - { from: target, to: done }");
+        assert!(!weighs_failure(&pb, "target", "check"));
+    }
+
+    #[test]
+    fn weighs_failure_is_true_when_the_target_routes_on_the_failed_node() {
+        let conditions = [
+            "{ type: node_status, node: check, equals: failure }",
+            "{ type: output_match, node: check, pattern: FAIL }",
+            "{ type: output_field, node: check, field: verdict, equals: bad }",
+            "{ type: no_new_items, node: check, field: items, rounds: 1 }",
+        ];
+        for c in conditions {
+            let pb = gate(&format!(
+                "  - {{ from: other, to: done }}\n  - {{ from: target, to: bad, condition: {c} }}\n  - {{ from: target, to: done, fallback: true }}"
+            ));
+            assert!(weighs_failure(&pb, "target", "check"), "{c}");
+            assert!(!weighs_failure(&pb, "target", "other"), "{c}");
+        }
+    }
+
+    #[test]
+    fn weighs_failure_is_false_for_a_plain_target() {
+        let pb = gate("  - { from: other, to: done }\n  - { from: target, to: done }");
+        assert!(!weighs_failure(&pb, "target", "check"));
+        let pb = gate(
+            "  - { from: other, to: done }\n  - { from: target, to: done, condition: { type: node_status, node: target, equals: success } }\n  - { from: target, to: bad, fallback: true }",
+        );
+        assert!(!weighs_failure(&pb, "target", "check"));
     }
 }

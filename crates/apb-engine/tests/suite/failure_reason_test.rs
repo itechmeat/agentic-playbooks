@@ -103,15 +103,20 @@ fn child_prepare_refusal_is_recorded_on_the_node_and_fails_the_parent() {
         "node c's output must name the refusal: {c_output}"
     );
 
-    // The parent run itself then dies with no outgoing edge out of `c`
-    // (issue #42 finding 3), and that is ALSO recorded, not just the node.
-    let run_error_reason = events.iter().find_map(|e| match &e.payload {
-        EventPayload::RunError { reason, .. } => Some(reason.clone()),
+    // The parent run itself then stops at `c`, whose failure no edge takes
+    // (issue #42 finding 3), and that is ALSO recorded, not just the node:
+    // the run error names `c` with the first line of its output.
+    let run_error = events.iter().find_map(|e| match &e.payload {
+        EventPayload::RunError { node, reason } => Some((node.clone(), reason.clone())),
         _ => None,
     });
-    let run_error_reason =
-        run_error_reason.unwrap_or_else(|| panic!("expected a RunError event, got {events:?}"));
-    assert!(run_error_reason.contains("no outgoing edge"));
+    let (run_error_node, run_error_reason) =
+        run_error.unwrap_or_else(|| panic!("expected a RunError event, got {events:?}"));
+    assert_eq!(run_error_node.as_deref(), Some("c"));
+    assert_eq!(
+        run_error_reason,
+        "sub-playbook `child` (node `c`): invalid: connector bindings present but no connector permit"
+    );
     let run_finished_seq = events
         .iter()
         .find(|e| matches!(e.payload, EventPayload::RunFinished { .. }))

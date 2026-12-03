@@ -70,6 +70,7 @@ guard concurrency
 guard deadline
 guard eval_doubles
 guard evidence
+guard failure_held
 guard list_pilot
 guard list_skip
 guard person_only
@@ -139,6 +140,7 @@ mcp not_found
 mcp notify_failed
 mcp notify_unavailable
 mcp off
+mcp patch_playbook
 mcp plan_expired
 mcp plan_replayed
 mcp plan_stale
@@ -150,6 +152,7 @@ mcp read_only
 mcp read_only_server
 mcp read_report
 mcp redact
+mcp rerun_from_run
 mcp resolve_intent
 mcp resume_run
 mcp resume_with_budget

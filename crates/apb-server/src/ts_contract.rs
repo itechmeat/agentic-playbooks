@@ -97,6 +97,7 @@ fn render_types() -> String {
         apb_engine::host_task::HintSource::decl(&cfg),
         apb_engine::host_task::FallbackOf::decl(&cfg),
         apb_engine::host_task::PendingHostTask::decl(&cfg),
+        apb_engine::host_task::FailedBefore::decl(&cfg),
         apb_engine::event::ReviewRecommendation::decl(&cfg),
         // The publish step: the plan a person consents to and each node's
         // target, push and result.
@@ -192,6 +193,7 @@ fn render_types() -> String {
         apb_mcp::tools::trigger::CheckState::decl(&cfg),
         apb_mcp::tools::trigger::CheckLine::decl(&cfg),
         apb_engine::run_view::StartedRunView::decl(&cfg),
+        apb_engine::run_view::RepairView::decl(&cfg),
         apb_engine::run_view::StartedRuns::decl(&cfg),
         apb_engine::event::UntrustedNode::decl(&cfg),
         // --- 0.23.0 stats (C3) ---

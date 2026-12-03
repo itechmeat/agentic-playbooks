@@ -43,9 +43,28 @@ impl RunGuardTracker {
     }
 
     /// The `requires` of the guard a checkpoint appended now carries, or
-    /// `None` while the run is not guarded.
-    pub(super) fn requires_after_checkpoint(&self) -> Option<Vec<String>> {
-        (!self.requires.is_empty()).then(|| self.requires.clone())
+    /// `None` while the run is not guarded. With `adds` (a failed finish of
+    /// a node that may hold an edge adds `failure_held`), the latest names
+    /// plus that one, sorted in declaration order, also when the run was not
+    /// guarded before.
+    pub(super) fn requires_after_checkpoint(
+        &self,
+        adds: Option<apb_core::validate::GuardedFeature>,
+    ) -> Option<Vec<String>> {
+        let mut requires = self.requires.clone();
+        if let Some(feature) = adds
+            && !requires.iter().any(|n| n == feature.as_str())
+        {
+            requires.push(feature.as_str().to_string());
+            // A name this binary does not know (a newer apb's) sorts last.
+            requires.sort_by_key(|n| {
+                (
+                    apb_core::validate::GuardedFeature::parse(n).map_or(usize::MAX, |f| f as usize),
+                    n.clone(),
+                )
+            });
+        }
+        (!requires.is_empty()).then_some(requires)
     }
 }
 

@@ -452,6 +452,49 @@ describe('NextActionsPanel', () => {
     expect(allByTestId('next-action-no-line')).toHaveLength(1)
   })
 
+  it('resume of a failed run sends from_node', async () => {
+    resumeRun.mockResolvedValue({ run_id: 'parent' })
+    const rerun: NextAction = {
+      code: 'resume_run',
+      run_id: 'parent',
+      target: { node: 'check' },
+      args: [{ name: 'from_node', value: { kind: 'given', value: 'check' }, required: true }],
+      principals: ['person', 'operator', 'host'],
+      ready: true,
+      reason: "re-run `check` in the run's own definition",
+      command: 'apb resume --from-node=check parent',
+    }
+    show({ actions: runActions([rerun], { status: 'failed', stop: 'finished' }) })
+    const button = byTestId('next-action-resume')!
+    expect(button.textContent).toContain('Re-run check')
+    button.click()
+    await tick()
+    expect(resumeRun).toHaveBeenCalledWith('parent', 'w', {
+      consentNonce: undefined,
+      launchNonce: undefined,
+      fromNode: 'check',
+    })
+  })
+
+  it('a patch action links to the editor', () => {
+    const patch: NextAction = {
+      code: 'patch_playbook',
+      run_id: 'parent',
+      target: { node: 'check' },
+      args: [
+        { name: 'id', value: { kind: 'given', value: 'gate pb' }, required: true },
+        { name: 'yaml', value: { kind: 'supplied', hint: 'the corrected definition' }, required: true },
+      ],
+      principals: ['person', 'host'],
+      ready: true,
+      reason: 'patch the playbook `gate pb`',
+    }
+    show({ actions: runActions([patch], { status: 'failed', stop: 'finished' }) })
+    const link = byTestId('next-action-edit')!.querySelector('a')!
+    expect(link.getAttribute('href')).toBe('#/edit/w/gate%20pb')
+    expect(byTestId('next-action-no-line')).toBeNull()
+  })
+
   it('hides itself when every action has a control elsewhere', () => {
     const controls = pageControls({ questions: [], reviews: [{ node: 'gate' }], publishes: [] }, false)
     show({ actions: runActions([review()]), controls })

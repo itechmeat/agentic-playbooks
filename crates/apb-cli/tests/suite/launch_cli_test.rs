@@ -248,7 +248,13 @@ fn resume_all_leaves_a_run_the_launch_policy_refuses() {
         )));
     let after = journal(&p, &res);
     assert_eq!(after.len(), before, "nothing journaled: {after:?}");
-    assert_eq!(after.last().unwrap()["type"], "run_paused", "still paused");
+    // The run guard the held failure of `s` named follows every checkpoint.
+    let last = after
+        .iter()
+        .rev()
+        .find(|e| e["type"] != "run_guard")
+        .unwrap();
+    assert_eq!(last["type"], "run_paused", "still paused");
 }
 
 /// Starts `pb` the way an older apb did (no launch record) and returns the
