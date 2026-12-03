@@ -85,9 +85,26 @@ impl From<VersioningError> for ToolError {
                 ToolError::Engine(render_validation_issues(&issues))
             }
             VersioningError::Conflict(m) => ToolError::Conflict(m),
+            VersioningError::CurrentMoved { detail, .. } => ToolError::Conflict(detail),
             // The message starts with its code and names the person's next
             // action (the dashboard editor, or `apb launch floor`).
             VersioningError::Launch(e) => ToolError::Conflict(e.to_string()),
+            other => ToolError::Engine(other.to_string()),
+        }
+    }
+}
+
+impl From<apb_core::bundle::BundleError> for ToolError {
+    fn from(e: apb_core::bundle::BundleError) -> Self {
+        use apb_core::bundle::BundleError;
+        match e {
+            // A refused move (`current` moved meanwhile) answers its conflict.
+            BundleError::Versioning(e) => ToolError::from(e),
+            BundleError::Registry(e) => ToolError::from(e),
+            // A refused script or bundle: nothing was written.
+            e @ (BundleError::Scripts(_) | BundleError::Format(_)) => {
+                ToolError::Conflict(e.to_string())
+            }
             other => ToolError::Engine(other.to_string()),
         }
     }

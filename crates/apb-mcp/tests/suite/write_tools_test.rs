@@ -30,7 +30,7 @@ fn playbook_create_new_then_load() {
     assert_eq!(v["id"], "brand-new");
     assert_eq!(v["version"], "1.0.0");
 
-    let loaded = playbook_get(dir.path(), "brand-new", None, DetailMode::Full).unwrap();
+    let loaded = playbook_get(dir.path(), "brand-new", None, DetailMode::Full, None).unwrap();
     assert_eq!(loaded["version"], "1.0.0");
     assert_eq!(loaded["playbook"]["id"], "brand-new");
 }
@@ -46,7 +46,7 @@ fn playbook_update_creates_minor_version() {
     assert_eq!(v["id"], "implement-task");
     assert_eq!(v["version"], "1.1.0");
 
-    let loaded = playbook_get(dir.path(), "implement-task", None, DetailMode::Full).unwrap();
+    let loaded = playbook_get(dir.path(), "implement-task", None, DetailMode::Full, None).unwrap();
     assert_eq!(loaded["version"], "1.1.0");
     assert_eq!(loaded["playbook"]["name"], "Implement Task v2");
 }
@@ -73,7 +73,7 @@ fn playbook_delete_trash_list_and_restore() {
     let v = playbook_delete(dir.path(), "implement-task").unwrap();
     let trashed = v["trashed"].as_str().expect("trashed path");
     assert!(Path::new(trashed).is_dir());
-    let err = playbook_get(dir.path(), "implement-task", None, DetailMode::Full).unwrap_err();
+    let err = playbook_get(dir.path(), "implement-task", None, DetailMode::Full, None).unwrap_err();
     assert!(matches!(err, ToolError::NotFound(_)), "got {err:?}");
 
     let listed = playbook_trash_list(dir.path()).unwrap();
@@ -82,7 +82,7 @@ fn playbook_delete_trash_list_and_restore() {
 
     let restored = playbook_trash_restore(dir.path(), "implement-task").unwrap();
     assert_eq!(restored["id"], "implement-task");
-    assert!(playbook_get(dir.path(), "implement-task", None, DetailMode::Full).is_ok());
+    assert!(playbook_get(dir.path(), "implement-task", None, DetailMode::Full, None).is_ok());
     assert_eq!(
         playbook_trash_list(dir.path()).unwrap(),
         serde_json::json!([])

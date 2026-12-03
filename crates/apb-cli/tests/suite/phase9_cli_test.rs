@@ -178,11 +178,11 @@ fn import_of_the_same_or_a_conflicting_bundle_asks_nothing() {
         .stderr(predicate::str::contains("import refused: see the preview"));
 }
 
-/// A version imported with scripts is approved only by naming its digest:
-/// `apb trust approve` without --digest prints the digest and the scripts
-/// and exits 2; with the digest it approves and activates the version.
-#[test]
-fn trust_approve_of_imported_scripts_needs_the_digest() {
+/// A project holding `implement-task` imported from a bundle with a script,
+/// with its own config dir: the project, the config dir, and the version's
+/// trust digest, read from the refusal of an approval that names none (a
+/// non-terminal one: the scripts are listed, nothing is approved).
+fn imported_with_scripts() -> (tempfile::TempDir, tempfile::TempDir, String) {
     let src = seeded_dir();
     let bundle = exported(&src);
     let (dst, cfg) = import_target();
@@ -194,67 +194,117 @@ fn trust_approve_of_imported_scripts_needs_the_digest() {
         .current_dir(dst.path())
         .assert()
         .success();
-
     let out = playbook()
-        .args(["trust", "approve", "implement-task"])
+        .args(["trust", "approve", "implement-task", "--json"])
         .env("APB_CONFIG_DIR", cfg.path())
         .current_dir(dst.path())
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout_has(&out.stdout, "node-lint.sh"),
-        "the scripts are listed"
-    );
-    let trust_digest = stdout
-        .lines()
-        .find_map(|l| l.split("--digest ").nth(1))
-        .expect("the refusal names the digest")
-        .trim()
-        .to_string();
-    assert!(
-        !fs::read_to_string(cfg.path().join("trust.json"))
-            .unwrap_or_default()
-            .contains(&trust_digest)
-    );
+    let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["scripts"][0]["path"], "node-lint.sh", "{answer}");
+    let trust_digest = answer["digest"].as_str().unwrap().to_string();
+    assert!(!approved_in(&cfg, &trust_digest));
+    (dst, cfg, trust_digest)
+}
 
-    playbook()
-        .args([
-            "trust",
-            "approve",
-            "implement-task",
-            "--digest",
-            "sha256:0000",
-        ])
-        .env("APB_CONFIG_DIR", cfg.path())
-        .current_dir(dst.path())
+/// Whether the trust store of the config dir `cfg` approves `digest`.
+fn approved_in(cfg: &tempfile::TempDir, digest: &str) -> bool {
+    fs::read_to_string(cfg.path().join("trust.json"))
+        .unwrap_or_default()
+        .contains(digest)
+}
+
+/// `apb trust approve` of a version imported with scripts, without a
+/// terminal: an agent's approval, refused by default with the command the
+/// person runs at a terminal, named digest or not; a digest that is not the
+/// content is refused as such. With the machine's
+/// `trust.agent_script_approval: allow` it approves by the digest and
+/// records the agent's approval, but a config dir redirected away from the
+/// default one counts it only when the default one allows it too.
+#[test]
+fn trust_approve_of_imported_scripts_without_a_terminal_is_an_agents() {
+    let (dst, cfg, trust_digest) = imported_with_scripts();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let mut default = elsewhere.path().to_path_buf();
+    let approve = |digest: &str, default: &std::path::Path| {
+        let mut cmd = playbook();
+        cmd.args(["trust", "approve", "implement-task", "--digest", digest])
+            .env("APB_CONFIG_DIR", cfg.path())
+            .env("APB_TEST_DEFAULT_CONFIG_DIR", default)
+            .current_dir(dst.path());
+        cmd
+    };
+    approve("sha256:0000", &default)
         .assert()
         .code(2)
         .stderr(predicate::str::contains(format!(
             "digests to {trust_digest}, not sha256:0000"
         )));
-    playbook()
-        .args([
-            "trust",
-            "approve",
-            "implement-task",
-            "--digest",
-            &trust_digest,
-        ])
-        .env("APB_CONFIG_DIR", cfg.path())
-        .current_dir(dst.path())
+    approve(&trust_digest, &default)
         .assert()
-        .success();
-    assert!(
-        fs::read_to_string(cfg.path().join("trust.json"))
-            .unwrap()
-            .contains(&trust_digest)
+        .code(2)
+        .stdout(predicate::str::contains(
+            "only a person approves the scripts",
+        ))
+        .stdout(predicate::str::contains(format!(
+            "apb trust approve implement-task --version 1.0.0 --digest {trust_digest}"
+        )))
+        .stdout(predicate::str::contains("node-lint.sh"));
+    assert!(!approved_in(&cfg, &trust_digest));
+
+    fs::write(
+        cfg.path().join("policy.yaml"),
+        "trust:\n  agent_script_approval: allow\n",
+    )
+    .unwrap();
+    // The config dir is redirected away from the default one, whose file
+    // does not allow it: the redirected `allow` alone approves nothing.
+    approve(&trust_digest, &default)
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains(
+            "only a person approves the scripts",
+        ));
+    assert!(!approved_in(&cfg, &trust_digest));
+    default = cfg.path().to_path_buf();
+    approve(&trust_digest, &default).assert().success();
+    let store = fs::read_to_string(cfg.path().join("trust.json")).unwrap();
+    let store: serde_json::Value = serde_json::from_str(&store).unwrap();
+    assert_eq!(
+        store["approved"][&trust_digest]["origin_kind"], "agent_generated",
+        "{store}"
     );
 }
 
-fn stdout_has(stdout: &[u8], needle: &str) -> bool {
-    String::from_utf8_lossy(stdout).contains(needle)
+/// At an interactive terminal, `apb trust approve --digest` shows the
+/// scripts and asks for the playbook's id: typed, the approval is the
+/// person's; anything else approves nothing.
+#[cfg(unix)]
+#[test]
+fn trust_approve_of_imported_scripts_at_a_terminal_is_a_persons() {
+    let (dst, cfg, trust_digest) = imported_with_scripts();
+    let args = [
+        "trust",
+        "approve",
+        "implement-task",
+        "--digest",
+        trust_digest.as_str(),
+    ];
+    let env = [("APB_CONFIG_DIR", cfg.path().to_str().unwrap())];
+    let question = "Type the playbook's id to approve these scripts:";
+    let (code, text) = crate::common::run_on_tty(dst.path(), &args, &env, question, "other\n");
+    assert_eq!(code, Some(2), "{text}");
+    assert!(text.contains("node-lint.sh"), "{text}");
+    assert!(!approved_in(&cfg, &trust_digest));
+
+    let (code, text) =
+        crate::common::run_on_tty(dst.path(), &args, &env, question, "implement-task\n");
+    assert_eq!(code, Some(0), "{text}");
+    let store = fs::read_to_string(cfg.path().join("trust.json")).unwrap();
+    assert!(store.contains(&trust_digest), "{store}");
+    assert!(store.contains("locally_approved"), "{store}");
+    assert!(!store.contains("agent_generated"), "{store}");
 }
 
 #[test]
@@ -402,7 +452,7 @@ fn import_of_a_bundle_with_scripts_reports_it_untrusted() {
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "does not run until approved by digest",
+            "does not run until a person approves them by digest",
         ))
         .stdout(predicate::str::contains("apb trust approve implement-task"));
     let pdir = dst.path().join(".apb/playbooks/implement-task");

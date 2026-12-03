@@ -254,7 +254,30 @@ fn gate_refusal_message(refusal: &serde_json::Value) -> String {
     }
 }
 
-pub(crate) fn run_list(root: &Path) -> ExitCode {
+/// `apb list [--scope]`: the project's playbooks, or with `--scope global`
+/// the global store's (no project needed). A project listing nothing names
+/// the global option when the global store holds playbooks.
+pub(crate) fn run_list(root: &Path, scope: &str) -> ExitCode {
+    let scope = match crate::util::parse_scope(scope) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    if scope == apb_core::scope::Scope::Global {
+        return match global_summaries() {
+            Ok(list) if list.is_empty() => {
+                println!("no global playbooks");
+                ExitCode::SUCCESS
+            }
+            Ok(list) => {
+                print_summaries(&list);
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("list failed: {e}");
+                ExitCode::from(2)
+            }
+        };
+    }
     let reg = match open_registry(root) {
         Ok(r) => r,
         Err(c) => return c,
@@ -262,18 +285,14 @@ pub(crate) fn run_list(root: &Path) -> ExitCode {
     match reg.list() {
         Ok(list) if list.is_empty() => {
             println!("no playbooks in .apb/playbooks");
+            let global = global_summaries().map(|l| l.len()).unwrap_or(0);
+            if global > 0 {
+                println!("the global store holds {global} playbook(s): apb list --scope global");
+            }
             ExitCode::SUCCESS
         }
         Ok(list) => {
-            for wfs in list {
-                println!(
-                    "{}\t{}\t(current: {}, versions: {})",
-                    wfs.id,
-                    wfs.name,
-                    wfs.current,
-                    wfs.versions.join(", ")
-                );
-            }
+            print_summaries(&list);
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -283,13 +302,74 @@ pub(crate) fn run_list(root: &Path) -> ExitCode {
     }
 }
 
-pub(crate) fn run_validate(root: &Path, name: Option<String>) -> ExitCode {
-    let reg = match open_registry(root) {
-        Ok(r) => r,
-        Err(c) => return c,
+/// The playbooks of the global store; none when it does not exist.
+fn global_summaries()
+-> Result<Vec<apb_core::registry::PlaybookSummary>, apb_core::registry::RegistryError> {
+    match apb_core::store::global_playbooks_parent().filter(|p| p.is_dir()) {
+        Some(parent) => Registry::open_dir(&parent)?.list(),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn print_summaries(list: &[apb_core::registry::PlaybookSummary]) {
+    for wfs in list {
+        println!(
+            "{}\t{}\t(current: {}, versions: {})",
+            wfs.id,
+            wfs.name,
+            wfs.current,
+            wfs.versions.join(", ")
+        );
+    }
+}
+
+/// `apb validate [<id>] [--scope]`: the playbooks of the project, or with
+/// `--scope global` of the global store, each validated with its store's
+/// origin, its eval suite and scenarios, the profiles and scripts a run
+/// would not find, and (validating all) its store's profile models. The
+/// project's own findings (requires, connectors) run only in a project.
+pub(crate) fn run_validate(root: &Path, name: Option<String>, scope: &str) -> ExitCode {
+    use apb_core::profile_store::PlaybookOrigin;
+    let scope = match crate::util::parse_scope(scope) {
+        Ok(s) => s,
+        Err(code) => return code,
     };
+    let (reg, origin) = match scope {
+        apb_core::scope::Scope::Project => match open_registry(root) {
+            Ok(r) => (r, PlaybookOrigin::Project),
+            Err(c) => return c,
+        },
+        apb_core::scope::Scope::Global => {
+            let Some(parent) = apb_core::store::global_playbooks_parent() else {
+                eprintln!(
+                    "no global config dir: APB_CONFIG_DIR, XDG_CONFIG_HOME and HOME are all unset"
+                );
+                return ExitCode::from(2);
+            };
+            match Registry::open_dir(&parent) {
+                Ok(r) if parent.join("playbooks").is_dir() => (r, PlaybookOrigin::Global),
+                // No global store yet: nothing to validate, as `apb list
+                // --scope global` lists nothing; a named playbook is not
+                // there, as in an empty store.
+                _ => {
+                    return match name.as_deref() {
+                        None => {
+                            println!("no global playbooks");
+                            ExitCode::SUCCESS
+                        }
+                        Some(id) => {
+                            let id = crate::util::sanitize_for_terminal(id, 128);
+                            println!("{id}: error playbook `{id}` not found");
+                            ExitCode::from(1)
+                        }
+                    };
+                }
+            }
+        }
+    };
+    let in_project = root.join(".apb").is_dir();
     let validate_all = name.is_none();
-    // Whole-project validation enumerates by directory, not through the
+    // Whole-store validation enumerates by directory, not through the
     // listing: `Registry::list` drops a playbook that fails to load, which
     // would hide exactly the definitions a validator exists to report.
     let names: Vec<String> = match name {
@@ -300,11 +380,8 @@ pub(crate) fn run_validate(root: &Path, name: Option<String>) -> ExitCode {
     for id in names {
         match reg.load(&id, None) {
             Ok(loaded) => {
-                let ctx = ValidationContext::for_registry(
-                    &reg,
-                    apb_core::profile_store::PlaybookOrigin::Project,
-                )
-                .with_child_outputs(&loaded.playbook, &reg);
+                let ctx = ValidationContext::for_registry(&reg, origin)
+                    .with_child_outputs(&loaded.playbook, &reg);
                 let mut report = validate(&loaded.playbook, &ctx);
                 // Profiles and scripts a run would not find here (V91, V92),
                 // with their own severity: an error fails every run of this
@@ -314,7 +391,7 @@ pub(crate) fn run_validate(root: &Path, name: Option<String>) -> ExitCode {
                     .issues
                     .extend(apb_core::preflight::missing_references(
                         root,
-                        apb_core::profile_store::PlaybookOrigin::Project,
+                        origin,
                         &reg.version_dir(&id, &loaded.version),
                         &loaded.playbook,
                     ));
@@ -323,14 +400,15 @@ pub(crate) fn run_validate(root: &Path, name: Option<String>) -> ExitCode {
                 }
                 // The local preflight (requires, connectors): warnings, since
                 // another machine may well meet them; the run gate refuses.
-                for (code, message) in apb_core::preflight::findings(root, &loaded.playbook) {
-                    println!("{id}: warning {code} {message}");
+                if in_project {
+                    for (code, message) in apb_core::preflight::findings(root, &loaded.playbook) {
+                        println!("{id}: warning {code} {message}");
+                    }
                 }
+                let playbook_dir = reg.base().join("playbooks").join(&id);
                 // --- 0.24.0 eval suites ---
-                let suite_issues = apb_engine::eval::checks::validate_suite(
-                    &root.join(".apb/playbooks").join(&id),
-                    &loaded.playbook,
-                );
+                let suite_issues =
+                    apb_engine::eval::checks::validate_suite(&playbook_dir, &loaded.playbook);
                 for issue in &suite_issues {
                     let sev = match issue.severity {
                         Severity::Error => "error",
@@ -342,10 +420,8 @@ pub(crate) fn run_validate(root: &Path, name: Option<String>) -> ExitCode {
                 // --- end 0.24.0 eval suites ---
                 // Scenario files (`evals/scenarios/`, V146-V151): an error
                 // fails the validation like an eval case's.
-                let scenario_issues = apb_core::scenario::validate_all(
-                    &root.join(".apb/playbooks").join(&id),
-                    &loaded.playbook,
-                );
+                let scenario_issues =
+                    apb_core::scenario::validate_all(&playbook_dir, &loaded.playbook);
                 for issue in &scenario_issues {
                     print_issue(&id, issue);
                 }
@@ -364,7 +440,7 @@ pub(crate) fn run_validate(root: &Path, name: Option<String>) -> ExitCode {
             }
         }
     }
-    if validate_all && !validate_profile_models(root, &reg.profiles()) {
+    if validate_all && !validate_profile_models(&reg.base().join("profiles"), &reg.profiles()) {
         failed = true;
     }
     if failed {
@@ -394,7 +470,7 @@ fn print_issue(id: &str, issue: &apb_core::validate::Issue) {
     );
 }
 
-/// Whole-project `apb validate` also checks every project profile's models
+/// Whole-store `apb validate` also checks every profile's models in the store
 /// ([`apb_core::model_check`]): a model zcode's allowlist or the config's
 /// `model_policy` refuses is an error (`zcode_model_not_allowed`,
 /// `model_policy_violation`); one outside apb's list for its agent, or one the
@@ -407,12 +483,12 @@ fn print_issue(id: &str, issue: &apb_core::validate::Issue) {
 /// form is an error (`agent_no_invocation`). Returns whether no profile had
 /// an error. An unreadable profile is left to the run-time resolver, which
 /// reports it with its own error.
-fn validate_profile_models(root: &Path, names: &[String]) -> bool {
+fn validate_profile_models(profiles_dir: &Path, names: &[String]) -> bool {
     use apb_core::model_check::{self, ModelIssue};
     let docs: Vec<(&String, apb_core::profile::ProfileDoc)> = names
         .iter()
         .filter_map(|name| {
-            let path = root.join(".apb/profiles").join(name).join("profile.yaml");
+            let path = profiles_dir.join(name).join("profile.yaml");
             let doc = std::fs::read_to_string(&path)
                 .ok()
                 .and_then(|y| apb_core::profile::ProfileDoc::from_yaml(&y).ok())?;

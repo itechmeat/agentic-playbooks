@@ -306,7 +306,13 @@ pub fn playbook_prepare_run(
     let token = crate::plan::encode(&payload);
     // What a run of the plan's version takes and spends in the target
     // workspace; the budget is execute_plan's argument, not the plan's.
-    let estimate = super::budget::playbook_estimate(&root_b, id, Some(&pf.version)).ok();
+    let estimate = super::budget::playbook_estimate(
+        &root_b,
+        id,
+        Some(&pf.version),
+        apb_core::scope::Scope::Project,
+    )
+    .ok();
     Ok(json!({
         "plan": {
             "workspace": workspace,
@@ -349,47 +355,103 @@ fn list_children(
     }
 }
 
+/// The refusal code of an agent's approval of scripts this machine leaves
+/// to a person (`trust.agent_script_approval` not `allow`).
+pub const SCRIPT_APPROVAL_NEEDS_A_PERSON: &str = "script_approval_needs_a_person";
+
 /// Activates a playbook after a successful trial or explicit confirmation (spec
 /// 8.3): the digest is approved (agent-generated), then the lifecycle becomes
 /// active. Also works with the global scope (otherwise a global draft could
 /// never be activated).
 ///
-/// A version an import wrote with scripts is approved only by naming its
-/// exact trust digest (`digest`): without one the answer is
-/// `digest_required` with the digest and the scripts to review, and a digest
-/// that is not the version's content now is `digest_mismatch`. Neither
-/// changes anything.
+/// A version an import or an update wrote with scripts is a person's to
+/// approve: the answer is `script_approval_needs_a_person` with the digest,
+/// the scripts and the command the person runs, unless this machine's
+/// `policy.yaml` sets `trust.agent_script_approval: allow` (narrowed by the
+/// project's at `root`, and held to the default config dir's file under a
+/// redirected one). Then it is approved only by naming its exact trust
+/// digest (`digest`): without one the answer is `digest_required` with the
+/// digest and the scripts to review, and a digest that is not the version's
+/// content now is `digest_mismatch`. A run step (`step`) approves nothing,
+/// whatever the setting. No refusal changes anything.
 pub fn playbook_approve(
     root: &Path,
     id: &str,
     version: Option<&str>,
     scope: &str,
     digest: Option<&str>,
+    step: &apb_core::step_env::StepCaller,
 ) -> Result<Value, ToolError> {
+    let setting = apb_core::policy_file::agent_script_approval(Some(root));
     approve_playbook(
         root,
         id,
         version,
         scope,
         digest,
-        apb_core::trust::OriginKind::AgentGenerated,
+        apb_core::versioning::approval::Approver::Agent(setting),
+        step,
     )
 }
 
-/// [`playbook_approve`] with the approval recorded as `origin`: an agent's
-/// (`AgentGenerated`) or a person's (`LocallyApproved`, `apb trust approve`).
+/// What a person's approval of `version` of `id` in `scope` (the current
+/// version when `None`) is shown before its typed confirmation: the
+/// version, its digest and its scripts, when it holds scripts an import or
+/// an update wrote; `None` otherwise, and for a scope or a version that does
+/// not read (the approval then answers for it). Reads only.
+pub fn scripts_to_approve(
+    root: &Path,
+    id: &str,
+    version: Option<&str>,
+    scope: &str,
+) -> Option<apb_core::versioning::approval::ScriptsToApprove> {
+    let super::ScopeArg::Store(_, parent) = super::scope_arg(root, Some(scope)).ok()? else {
+        return None;
+    };
+    apb_core::versioning::approval::scripts_to_approve(&parent, id, version)
+        .ok()
+        .flatten()
+}
+
+/// [`playbook_approve`] by `approver`: an agent's (`playbook_approve`, `apb
+/// trust approve` without a terminal) or a person's (`apb trust approve` at
+/// an interactive terminal), recorded with its origin. The one approval
+/// path of every surface: a run step (`step`) is refused here, whoever the
+/// approver and whatever the setting, so no surface approves from a run.
 pub fn approve_playbook(
     root: &Path,
     id: &str,
     version: Option<&str>,
     scope: &str,
     digest: Option<&str>,
-    origin: apb_core::trust::OriginKind,
+    approver: apb_core::versioning::approval::Approver,
+    step: &apb_core::step_env::StepCaller,
 ) -> Result<Value, ToolError> {
-    use apb_core::versioning::approval::{ApproveError, approve_version};
-    let (_, definition_parent) = super::scope_parent(root, scope)?;
-    let approved = match approve_version(&definition_parent, id, version, digest, origin) {
+    use apb_core::versioning::approval::{ApproveError, approve_version, person_command};
+    super::outside_run(step, "approving a playbook version")?;
+    let (store_scope, definition_parent) = match super::scope_arg(root, Some(scope))? {
+        super::ScopeArg::Store(store_scope, parent) => (store_scope, parent),
+        super::ScopeArg::Unknown(answer) => return Ok(answer),
+    };
+    let approved = match approve_version(&definition_parent, id, version, digest, approver) {
         Ok(a) => a,
+        Err(ApproveError::PersonRequired {
+            version,
+            digest,
+            scripts,
+        }) => {
+            let command = person_command(id, store_scope, &version, &digest);
+            return Ok(json!({
+                "error": SCRIPT_APPROVAL_NEEDS_A_PERSON,
+                "id": id,
+                "version": version,
+                "scope": scope,
+                "digest": digest,
+                "scripts": scripts,
+                "command": command,
+                "detail": format!("this version holds scripts an import or an update wrote, and on this machine only a person approves them: show the scripts to the person and ask them to review them and run `{command}` at an interactive terminal. An agent approves them only where the machine's policy.yaml sets trust.agent_script_approval: allow"),
+            }));
+        }
         Err(ApproveError::DigestRequired { digest, scripts }) => {
             return Ok(json!({
                 "error": "digest_required",
@@ -421,5 +483,6 @@ pub fn approve_playbook(
         "scope": scope,
         "lifecycle": "active",
         "trusted": true,
+        "origin": approver.origin().as_str(),
     }))
 }

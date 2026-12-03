@@ -45,23 +45,47 @@ pub struct BundleScript {
     pub executable: bool,
 }
 
+impl BundleScript {
+    /// The script at `path` (relative to `scripts/`) holding the UTF-8 bytes
+    /// of `content`: an entry of MCP `playbook_update`'s `scripts`.
+    pub fn from_text(path: &str, content: &str, executable: bool) -> Self {
+        BundleScript {
+            path: path.to_string(),
+            content_base64: STANDARD.encode(content.as_bytes()),
+            executable,
+        }
+    }
+}
+
 /// The scripts of the version directory `version_dir`, for export. A
 /// version without scripts (no `scripts/` directory, or an empty one)
 /// exports an empty list.
 pub(super) fn export_scripts(version_dir: &Path) -> Result<Vec<BundleScript>, ScriptsError> {
     let scripts_dir = version_dir.join("scripts");
     match fs::symlink_metadata(&scripts_dir) {
+        Ok(_) => read_scripts_dir(&scripts_dir),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The regular files under `dir`, each with its path relative to `dir`, as
+/// a bundle carries them: the walk and the limits of the definition digest,
+/// under the bundle's one script path rule. A `dir` that is not a directory
+/// is refused; an empty one holds none.
+pub fn read_scripts_dir(dir: &Path) -> Result<Vec<BundleScript>, ScriptsError> {
+    match fs::symlink_metadata(dir) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => {
-            return Err(ScriptsError(
-                "`scripts` of the version is not a directory".into(),
-            ));
+            return Err(ScriptsError(format!(
+                "`{}` is not a directory",
+                dir.display()
+            )));
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     }
     let (files, _digest) =
-        read_tree_files(&scripts_dir, &TreeLimits::default()).map_err(|e| export_error(&e))?;
+        read_tree_files(dir, &TreeLimits::default()).map_err(|e| export_error(&e))?;
     check_script_paths(files.iter().map(|f| f.rel.as_str()))?;
     Ok(files
         .into_iter()
@@ -83,7 +107,7 @@ fn export_error(err: &ContentError) -> ScriptsError {
         ContentError::TooLarge(what) => format!("over the scripts limit: {what}"),
         ContentError::Io(e) => format!("read failed: {e}"),
     };
-    ScriptsError(format!("cannot export the version's scripts: {detail}"))
+    ScriptsError(format!("cannot read the scripts: {detail}"))
 }
 
 /// The ONE path-safety rule for bundle scripts, applied by export (over the

@@ -76,13 +76,14 @@ pub fn preview(
     let playbook_dir = playbooks_dir(root).join(id);
     let current = read_current_pointer(&playbook_dir);
     let unchanged = unchanged_import(
-        root,
+        &crate::versioning::PlaybookStore::project(root),
         id,
         &bundle.playbook,
+        None,
         checked.version_override,
         checked.scripts(),
     )
-    .is_some();
+    .is_ok_and(|current| current.is_some());
     let version_taken = !unchanged
         && checked.version_override.is_some_and(|v| {
             list_versions(&playbook_dir).is_ok_and(|have| have.iter().any(|h| h == v))
@@ -130,10 +131,12 @@ pub fn preview(
             && match checked.scripts() {
                 ImportedScripts::Bundle(files) => !files.is_empty(),
                 // A format-1 bundle keeps the current scripts, and with
-                // them an import approval they still wait for.
-                ImportedScripts::CarryCurrent => {
-                    inherited_import(&playbook_dir, current.as_deref()).is_some()
-                }
+                // them an import approval they still wait for (or a record
+                // that cannot be told, which refuses the import).
+                ImportedScripts::CarryCurrent => !matches!(
+                    inherited_import(&playbook_dir, current.as_deref()),
+                    Ok(None)
+                ),
             },
         scripts,
         errors,

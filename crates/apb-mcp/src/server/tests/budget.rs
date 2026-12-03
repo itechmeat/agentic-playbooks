@@ -150,6 +150,7 @@ async fn playbook_get_estimate_true() {
         workspace: None,
         detail: None,
         estimate,
+        scope: None,
     };
     let plain: serde_json::Value = serde_json::from_str(&result_text(
         &server.playbook_get(Parameters(get(None))).await,

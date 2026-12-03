@@ -801,7 +801,7 @@ fn a_save_on_top_of_an_unapproved_import_still_needs_the_approval() {
         "the save does not vouch for the scripts"
     );
     assert!(import_pending(&dir, &saved.version, &digest, &trust));
-    let kind = apb_core::trust::OriginKind::LocallyApproved;
+    let kind = apb_core::versioning::approval::Approver::Person;
     assert!(matches!(
         approve_version(&def_parent, "va", None, None, kind),
         Err(ApproveError::DigestRequired { .. })
@@ -839,7 +839,7 @@ fn an_approval_lists_the_scripts_as_they_are_now() {
     fs::write(scripts_dir.join("x.sh"), "echo changed\n").unwrap();
     fs::write(scripts_dir.join("y.sh"), "echo added\n").unwrap();
 
-    let kind = apb_core::trust::OriginKind::LocallyApproved;
+    let kind = apb_core::versioning::approval::Approver::Person;
     match approve_version(&b.path().join(".apb"), "va", None, None, kind).unwrap_err() {
         ApproveError::DigestRequired { scripts, .. } => {
             let paths: Vec<&str> = scripts.iter().map(|s| s.path.as_str()).collect();
@@ -880,7 +880,7 @@ fn an_imported_version_with_scripts_is_approved_only_by_its_exact_digest() {
     };
     assert!(pending());
 
-    let kind = apb_core::trust::OriginKind::LocallyApproved;
+    let kind = apb_core::versioning::approval::Approver::Person;
     match approve_version(&def_parent, "va", None, None, kind).unwrap_err() {
         ApproveError::DigestRequired {
             digest: named,
@@ -976,4 +976,511 @@ fn an_export_carries_no_diagram() {
         imported.is_file(),
         "the imported version must carry a derived diagram"
     );
+}
+
+// --- playbook-scope D3: scripts in an update --------------------------------
+
+const GATE: &str = "schema: 2\nid: gate\nname: Gate\nversion: 1.0.0\nnodes:\n  - { id: start, type: start }\n  - { id: check, type: script, script: scripts/check.sh, runner: sh }\n  - { id: done, type: finish, outcome: success }\nedges:\n  - { from: start, to: check }\n  - { from: check, to: done }\n";
+
+/// A project holding `gate` 1.0.0, saved through apb, with `files`
+/// (path, content) written into its `scripts/`.
+fn seed_gate(root: &Path, files: &[(&str, &str)]) {
+    init_project(root).unwrap();
+    apb_core::versioning::save_definition(root, "gate", GATE, None, true).unwrap();
+    let scripts = root.join(".apb/playbooks/gate/1.0.0/scripts");
+    for (path, content) in files {
+        let dst = scripts.join(path);
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::write(&dst, content).unwrap();
+    }
+}
+
+fn update(
+    root: &Path,
+    yaml: &str,
+    base: &str,
+    scripts: Vec<apb_core::bundle::BundleScript>,
+    via: apb_core::versioning::UpdateVia,
+) -> Result<apb_core::versioning::Saved, BundleError> {
+    apb_core::bundle::update_with_scripts(
+        &apb_core::versioning::PlaybookStore::project(root),
+        "gate",
+        yaml,
+        base,
+        scripts,
+        via,
+    )
+}
+
+fn mcp() -> apb_core::versioning::UpdateVia {
+    apb_core::versioning::UpdateVia::Mcp
+}
+
+fn agent() -> apb_core::launch::floor::SaveChannel {
+    apb_core::launch::floor::SaveChannel::Agent
+}
+
+fn gate_sidecar(root: &Path, version: &str) -> apb_core::versioning::VersionProvenance {
+    apb_core::versioning::read_provenance_in(&root.join(".apb/playbooks/gate"), version).unwrap()
+}
+
+fn gate_files(root: &Path, version: &str) -> Vec<String> {
+    let dir = root
+        .join(".apb/playbooks/gate")
+        .join(version)
+        .join("scripts");
+    let (files, _) =
+        apb_core::content::read_tree_files(&dir, &apb_core::content::TreeLimits::default())
+            .unwrap();
+    files.into_iter().map(|f| f.rel).collect()
+}
+
+#[test]
+fn an_update_with_scripts_holds_exactly_the_given_tree() {
+    let _cfg = crate::common::config_sandbox();
+    let dir = tempfile::tempdir().unwrap();
+    seed_gate(dir.path(), &[("a.sh", "echo a\n"), ("b.sh", "echo b\n")]);
+    let saved = update(
+        dir.path(),
+        GATE,
+        "1.0.0",
+        vec![script("check.sh", b"exit 0\n")],
+        mcp(),
+    )
+    .unwrap();
+    assert_eq!(saved.version, "1.1.0");
+    assert_eq!(gate_files(dir.path(), "1.1.0"), ["check.sh"]);
+}
+
+#[test]
+fn an_update_entry_path_is_relative_to_scripts() {
+    let _cfg = crate::common::config_sandbox();
+    let dir = tempfile::tempdir().unwrap();
+    seed_gate(dir.path(), &[]);
+    let saved = update(
+        dir.path(),
+        GATE,
+        "1.0.0",
+        vec![script("check.sh", b"exit 0\n")],
+        mcp(),
+    )
+    .unwrap();
+    let vdir = dir.path().join(".apb/playbooks/gate").join(&saved.version);
+    assert!(vdir.join("scripts/check.sh").is_file());
+    let loaded = Registry::open(dir.path())
+        .unwrap()
+        .load("gate", Some(&saved.version))
+        .unwrap();
+    let issues = apb_core::preflight::missing_references(
+        dir.path(),
+        apb_core::profile_store::PlaybookOrigin::Project,
+        &vdir,
+        &loaded.playbook,
+    );
+    assert!(!issues.iter().any(|i| i.code == "V92"), "{issues:?}");
+}
+
+#[test]
+fn an_update_with_scripts_is_recorded_as_an_assembled_import() {
+    let _cfg = crate::common::config_sandbox();
+    let dir = tempfile::tempdir().unwrap();
+    seed_gate(dir.path(), &[]);
+    let scripts = vec![script("check.sh", b"exit 0\n")];
+    let saved = update(dir.path(), GATE, "1.0.0", scripts.clone(), mcp()).unwrap();
+    let sidecar = gate_sidecar(dir.path(), &saved.version);
+    assert_eq!(sidecar.created_by, "import");
+    let imported = sidecar.imported.unwrap();
+    assert_eq!(imported.file_name, None);
+    assert_eq!(imported.source, None);
+    assert_eq!(imported.source_id, "gate");
+    assert_eq!(imported.source_version, "");
+    let assembled = PlaybookBundle {
+        apb_bundle: 2,
+        id: "gate".to_string(),
+        version: String::new(),
+        playbook: GATE.to_string(),
+        layout: None,
+        scripts,
+        origin: None,
+    };
+    assert_eq!(imported.bundle_digest, assembled.digest(None).unwrap());
+    assert_eq!(imported.scripts.len(), 1);
+    assert_eq!(imported.scripts[0].path, "check.sh");
+    assert_eq!(
+        imported.digest,
+        trust_digest(dir.path(), "gate", &saved.version)
+    );
+    let update = imported.update.unwrap();
+    assert_eq!(update.by, "mcp");
+    assert_eq!(update.base_version, "1.0.0");
+}
+
+#[test]
+fn an_update_with_scripts_is_written_on_its_base() {
+    let _cfg = crate::common::config_sandbox();
+    let dir = tempfile::tempdir().unwrap();
+    seed_gate(dir.path(), &[]);
+    let pb = dir.path().join(".apb/playbooks/gate");
+    fs::create_dir_all(pb.join("layouts")).unwrap();
+    fs::write(pb.join("layouts/1.0.0.yaml"), "nodes: {}\n").unwrap();
+    // `current` moves to 1.1.0 after the update read 1.0.0.
+    apb_core::versioning::save_definition(
+        dir.path(),
+        "gate",
+        &GATE.replace("name: Gate", "name: Moved"),
+        None,
+        true,
+    )
+    .unwrap();
+    fs::write(pb.join("layouts/1.1.0.yaml"), "nodes: { moved: {} }\n").unwrap();
+    let err = update(
+        dir.path(),
+        &GATE.replace("name: Gate", "name: Repaired"),
+        "1.0.0",
+        vec![script("check.sh", b"exit 0\n")],
+        mcp(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            BundleError::Versioning(VersioningError::CurrentMoved { kept, .. }) if kept == "1.2.0"
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read_to_string(pb.join("current")).unwrap().trim(),
+        "1.1.0"
+    );
+    assert_eq!(
+        fs::read_to_string(pb.join("layouts/1.2.0.yaml")).unwrap(),
+        "nodes: {}\n"
+    );
+    let update = gate_sidecar(dir.path(), "1.2.0")
+        .imported
+        .unwrap()
+        .update
+        .unwrap();
+    assert_eq!(update.base_version, "1.0.0");
+}
+
+/// The version of `gate` an update with a changed script wrote, its trust
+/// digest now and the definition parent of the project at `root`.
+fn scripted_update(root: &Path) -> (String, String, std::path::PathBuf) {
+    seed_gate(root, &[]);
+    let saved = update(
+        root,
+        GATE,
+        "1.0.0",
+        vec![script("check.sh", b"exit 0\n")],
+        mcp(),
+    )
+    .unwrap();
+    let digest = trust_digest(root, "gate", &saved.version);
+    (saved.version, digest, root.join(".apb"))
+}
+
+/// Whether the run gate's rule holds `version` of `gate` under `parent`.
+fn gate_waits(parent: &Path, version: &str, digest: &str) -> bool {
+    apb_core::versioning::approval::pending_import(
+        &parent.join("playbooks/gate"),
+        version,
+        digest,
+        &apb_core::trust::TrustStore::load(),
+    )
+    .is_some()
+}
+
+/// By default only a person approves scripts an update wrote: an agent is
+/// refused with the version, the digest and the scripts, named digest or
+/// not, and nothing is recorded; a person names the digest and is recorded
+/// as the person.
+#[test]
+fn an_update_with_scripts_waits_for_a_persons_approval_of_its_digest() {
+    use apb_core::policy_file::AgentScriptApproval;
+    use apb_core::versioning::approval::{ApproveError, Approver, approve_version};
+    let _cfg = crate::common::config_sandbox();
+    let dir = tempfile::tempdir().unwrap();
+    let (version, digest, parent) = scripted_update(dir.path());
+    assert!(gate_waits(&parent, &version, &digest));
+    // What a person's typed confirmation shows: the scripts of this version
+    // only, never of a version without scripts an update wrote.
+    let shown = apb_core::versioning::approval::scripts_to_approve(&parent, "gate", None)
+        .unwrap()
+        .expect("the current version holds such scripts");
+    assert_eq!(
+        (shown.version.as_str(), shown.digest.as_str()),
+        (version.as_str(), digest.as_str())
+    );
+    assert_eq!(shown.scripts[0].path, "check.sh");
+    assert!(
+        apb_core::versioning::approval::scripts_to_approve(&parent, "gate", Some("1.0.0"))
+            .unwrap()
+            .is_none()
+    );
+
+    let agent = Approver::Agent(AgentScriptApproval::Deny);
+    for named in [None, Some(digest.as_str())] {
+        match approve_version(&parent, "gate", Some(&version), named, agent).unwrap_err() {
+            ApproveError::PersonRequired {
+                version: v,
+                digest: d,
+                scripts,
+            } => {
+                assert_eq!(
+                    (v.as_str(), d.as_str()),
+                    (version.as_str(), digest.as_str())
+                );
+                assert_eq!(scripts[0].path, "check.sh");
+            }
+            other => panic!("not person_required: {other}"),
+        }
+    }
+    assert!(
+        gate_waits(&parent, &version, &digest),
+        "a refusal records nothing"
+    );
+
+    let person = Approver::Person;
+    match approve_version(&parent, "gate", Some(&version), None, person).unwrap_err() {
+        ApproveError::DigestRequired { digest: named, .. } => assert_eq!(named, digest),
+        other => panic!("not digest_required: {other}"),
+    }
+    approve_version(&parent, "gate", Some(&version), Some(&digest), person).unwrap();
+    assert!(!gate_waits(&parent, &version, &digest));
+    assert_eq!(
+        apb_core::trust::TrustStore::load().origin(&digest),
+        Some(apb_core::trust::OriginKind::LocallyApproved)
+    );
+}
+
+/// Where the machine allows it, an agent approves such scripts by naming
+/// their digest, and the approval is recorded as the agent's.
+#[test]
+fn an_agent_approves_scripts_only_where_allowed_and_as_itself() {
+    use apb_core::policy_file::AgentScriptApproval;
+    use apb_core::versioning::approval::{ApproveError, Approver, approve_version};
+    let _cfg = crate::common::config_sandbox();
+    let dir = tempfile::tempdir().unwrap();
+    let (version, digest, parent) = scripted_update(dir.path());
+    let agent = Approver::Agent(AgentScriptApproval::Allow);
+    assert!(matches!(
+        approve_version(&parent, "gate", Some(&version), None, agent),
+        Err(ApproveError::DigestRequired { .. })
+    ));
+    approve_version(&parent, "gate", Some(&version), Some(&digest), agent).unwrap();
+    assert!(!gate_waits(&parent, &version, &digest));
+    assert_eq!(
+        apb_core::trust::TrustStore::load().origin(&digest),
+        Some(apb_core::trust::OriginKind::AgentGenerated)
+    );
+}
+
+/// The rule decides who may record an approval, never whether a recorded
+/// one counts: an agent's approval recorded before it (as apb 1.1.0 before
+/// this rule recorded one) still lets the version run.
+#[test]
+fn an_approval_recorded_before_the_rule_keeps_its_effect() {
+    let _cfg = crate::common::config_sandbox();
+    let dir = tempfile::tempdir().unwrap();
+    let (version, digest, parent) = scripted_update(dir.path());
+    apb_core::trust::TrustStore::load()
+        .approve(&digest, "gate", apb_core::trust::OriginKind::AgentGenerated)
+        .unwrap();
+    assert!(!gate_waits(&parent, &version, &digest));
+}
+
+/// An import's scripts follow the same rule as an update's: an agent is
+/// refused, and a person approves them by their digest.
+#[test]
+fn an_imported_version_with_scripts_is_a_persons_to_approve() {
+    use apb_core::policy_file::AgentScriptApproval;
+    use apb_core::versioning::approval::{ApproveError, Approver, approve_version};
+    let _cfg = crate::common::config_sandbox();
+    let b = tempfile::tempdir().unwrap();
+    init_project(b.path()).unwrap();
+    let version = import_bundle(
+        b.path(),
+        &bundle_with(vec![script("x.sh", b"echo\n")]),
+        true,
+        None,
+    )
+    .unwrap()
+    .version;
+    let parent = b.path().join(".apb");
+    let digest = trust_digest(b.path(), "va", &version);
+    let agent = Approver::Agent(AgentScriptApproval::Deny);
+    assert!(matches!(
+        approve_version(&parent, "va", None, Some(&digest), agent),
+        Err(ApproveError::PersonRequired { .. })
+    ));
+    assert!(!apb_core::trust::TrustStore::load().is_approved(&digest));
+    approve_version(&parent, "va", None, Some(&digest), Approver::Person).unwrap();
+    assert!(apb_core::trust::TrustStore::load().is_approved(&digest));
+}
+
+/// A record that cannot be told holds the version as if it listed scripts
+/// (fail closed): a sidecar that does not parse, or one that reads
+/// `created_by: import` without its import record, keeps the run gate
+/// refusing the version, an agent is refused as for any such version with
+/// the scripts as they are now, and a save on top of it is refused, since
+/// the new version could carry no record. A sidecar that never named an
+/// import keeps today's behaviour, and a person still approves the version
+/// by its digest, after which a save on top of it goes through.
+#[test]
+fn an_import_record_that_cannot_be_told_holds_the_version() {
+    use apb_core::policy_file::AgentScriptApproval;
+    use apb_core::versioning::approval::{ApproveError, Approver, approve_version};
+    let _cfg = crate::common::config_sandbox();
+    let dir = tempfile::tempdir().unwrap();
+    let (version, digest, parent) = scripted_update(dir.path());
+    let pb = parent.join("playbooks/gate");
+    let sidecar = pb.join("meta").join(format!("{version}.yaml"));
+    let renamed = GATE.replace("name: Gate", "name: Renamed");
+    let save = || {
+        apb_core::versioning::save_definition_by(dir.path(), "gate", &renamed, None, true, agent())
+    };
+    let agent_deny = Approver::Agent(AgentScriptApproval::Deny);
+    for (what, text) in [
+        ("a sidecar that does not parse", "created_by: [\n"),
+        ("an import without its record", "created_by: import\n"),
+    ] {
+        fs::write(&sidecar, text).unwrap();
+        assert!(gate_waits(&parent, &version, &digest), "{what}");
+        match approve_version(&parent, "gate", Some(&version), Some(&digest), agent_deny)
+            .unwrap_err()
+        {
+            ApproveError::PersonRequired { scripts, .. } => {
+                assert_eq!(scripts[0].path, "check.sh", "{what}")
+            }
+            other => panic!("{what}: not person_required: {other}"),
+        }
+        let err = save().unwrap_err();
+        assert!(
+            matches!(&err, VersioningError::Conflict(m) if m.contains("does not read")),
+            "{what}: {err}"
+        );
+        assert!(!pb.join("1.2.0").exists(), "{what}: nothing was written");
+    }
+
+    fs::write(&sidecar, "created_by: user\n").unwrap();
+    assert!(
+        !gate_waits(&parent, &version, &digest),
+        "a sidecar that never named an import"
+    );
+
+    fs::write(&sidecar, "created_by: [\n").unwrap();
+    approve_version(
+        &parent,
+        "gate",
+        Some(&version),
+        Some(&digest),
+        Approver::Person,
+    )
+    .unwrap();
+    assert!(!gate_waits(&parent, &version, &digest));
+    let saved = save().unwrap();
+    assert_eq!(saved.version, "1.2.0");
+    assert!(gate_sidecar(dir.path(), "1.2.0").imported.is_none());
+}
+
+#[test]
+fn an_update_with_unsafe_scripts_writes_nothing() {
+    let _cfg = crate::common::config_sandbox();
+    let dir = tempfile::tempdir().unwrap();
+    seed_gate(dir.path(), &[]);
+    let cases: [(&str, Vec<apb_core::bundle::BundleScript>); 3] = [
+        ("a path outside scripts", vec![script("../escape.sh", b"x")]),
+        (
+            "a case-folded collision",
+            vec![script("A.sh", b"x"), script("a.sh", b"y")],
+        ),
+        (
+            "a file used as a directory",
+            vec![script("a", b"x"), script("a/b", b"y")],
+        ),
+    ];
+    for (what, scripts) in cases {
+        let err = update(dir.path(), GATE, "1.0.0", scripts, mcp()).unwrap_err();
+        assert!(matches!(err, BundleError::Scripts(_)), "{what}: {err}");
+        let pb = dir.path().join(".apb/playbooks/gate");
+        assert!(!pb.join("1.1.0").exists(), "{what}");
+        assert!(!pb.join("meta/1.1.0.yaml").exists(), "{what}");
+    }
+}
+
+#[test]
+fn an_update_with_the_current_scripts_is_unchanged() {
+    let _cfg = crate::common::config_sandbox();
+    let dir = tempfile::tempdir().unwrap();
+    seed_gate(dir.path(), &[("check.sh", "exit 0\n")]);
+    let saved = update(
+        dir.path(),
+        GATE,
+        "1.0.0",
+        vec![script("check.sh", b"exit 0\n")],
+        mcp(),
+    )
+    .unwrap();
+    assert!(saved.unchanged);
+    assert_eq!(saved.version, "1.0.0");
+    assert!(!dir.path().join(".apb/playbooks/gate/1.1.0").exists());
+}
+
+#[test]
+fn a_yaml_save_on_an_unapproved_script_update_keeps_its_record() {
+    let _cfg = crate::common::config_sandbox();
+    let dir = tempfile::tempdir().unwrap();
+    seed_gate(dir.path(), &[]);
+    update(
+        dir.path(),
+        GATE,
+        "1.0.0",
+        vec![script("check.sh", b"exit 0\n")],
+        mcp(),
+    )
+    .unwrap();
+    let saved = apb_core::versioning::save_definition_by(
+        dir.path(),
+        "gate",
+        &GATE.replace("name: Gate", "name: Renamed"),
+        None,
+        true,
+        agent(),
+    )
+    .unwrap();
+    assert_eq!(saved.version, "1.2.0");
+    let imported = gate_sidecar(dir.path(), "1.2.0").imported.unwrap();
+    assert_eq!(imported.scripts.len(), 1);
+    let digest = trust_digest(dir.path(), "gate", "1.2.0");
+    assert!(
+        apb_core::versioning::approval::pending_import(
+            &dir.path().join(".apb/playbooks/gate"),
+            "1.2.0",
+            &digest,
+            &apb_core::trust::TrustStore::load(),
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn an_update_records_its_channel_never_a_person() {
+    let _cfg = crate::common::config_sandbox();
+    let dir = tempfile::tempdir().unwrap();
+    seed_gate(dir.path(), &[]);
+    let saved = update(
+        dir.path(),
+        GATE,
+        "1.0.0",
+        vec![script("check.sh", b"exit 0\n")],
+        apb_core::versioning::UpdateVia::Terminal,
+    )
+    .unwrap();
+    let update = gate_sidecar(dir.path(), &saved.version)
+        .imported
+        .unwrap()
+        .update
+        .unwrap();
+    assert_eq!(update.by, "terminal");
 }

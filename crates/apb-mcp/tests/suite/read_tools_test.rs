@@ -17,7 +17,7 @@ fn seed(root: &Path) {
 fn list_returns_playbook() {
     let dir = tempfile::tempdir().unwrap();
     seed(dir.path());
-    let v = playbook_list(dir.path()).unwrap();
+    let v = playbook_list(dir.path(), None).unwrap();
     assert_eq!(v[0]["id"], "implement-task");
     assert_eq!(v[0]["current"], "1.0.0");
 }
@@ -26,7 +26,7 @@ fn list_returns_playbook() {
 fn get_returns_yaml_and_model() {
     let dir = tempfile::tempdir().unwrap();
     seed(dir.path());
-    let v = playbook_get(dir.path(), "implement-task", None, DetailMode::Full).unwrap();
+    let v = playbook_get(dir.path(), "implement-task", None, DetailMode::Full, None).unwrap();
     assert_eq!(v["version"], "1.0.0");
     assert_eq!(v["playbook"]["nodes"][0]["type"], "start");
     assert!(v["yaml"].as_str().unwrap().contains("implement-task"));
@@ -52,7 +52,7 @@ fn seed_runnable(root: &Path) {
 fn validate_reports_ok() {
     let dir = tempfile::tempdir().unwrap();
     seed_runnable(dir.path());
-    let v = playbook_validate(dir.path(), "implement-task").unwrap();
+    let v = playbook_validate(dir.path(), "implement-task", None).unwrap();
     assert_eq!(v["valid"], true);
     assert!(v["issues"].as_array().unwrap().is_empty(), "{v}");
 }
@@ -64,7 +64,7 @@ fn validate_reports_a_missing_profile_and_script() {
     let _cfg = crate::common::config_sandbox();
     let dir = tempfile::tempdir().unwrap();
     seed(dir.path());
-    let v = playbook_validate(dir.path(), "implement-task").unwrap();
+    let v = playbook_validate(dir.path(), "implement-task", None).unwrap();
     assert_eq!(v["valid"], false, "{v}");
     let found: Vec<(&str, &str)> = v["issues"]
         .as_array()
@@ -92,7 +92,7 @@ fn validate_stays_valid_when_only_the_global_store_could_provide_a_profile() {
     let dir = tempfile::tempdir().unwrap();
     seed_runnable(dir.path());
     fs::remove_dir_all(dir.path().join(".apb/profiles/architect")).unwrap();
-    let v = playbook_validate(dir.path(), "implement-task").unwrap();
+    let v = playbook_validate(dir.path(), "implement-task", None).unwrap();
     assert_eq!(v["valid"], true, "{v}");
     let issues = v["issues"].as_array().unwrap();
     assert_eq!(issues.len(), 1, "{v}");
@@ -114,7 +114,7 @@ fn get_summary_includes_goal_when_present() {
     fs::write(root.join(".apb/playbooks/implement-task/current"), "1.0.0").unwrap();
     fs::create_dir_all(root.join(".apb/profiles/architect")).unwrap();
 
-    let v = playbook_get(root, "implement-task", None, DetailMode::Summary).unwrap();
+    let v = playbook_get(root, "implement-task", None, DetailMode::Summary, None).unwrap();
     assert_eq!(
         v["goal"]["statement"].as_str(),
         Some("the task is implemented and verified")
@@ -129,7 +129,14 @@ fn get_summary_includes_goal_when_present() {
 fn get_summary_omits_goal_key_when_absent() {
     let dir = tempfile::tempdir().unwrap();
     seed(dir.path());
-    let v = playbook_get(dir.path(), "implement-task", None, DetailMode::Summary).unwrap();
+    let v = playbook_get(
+        dir.path(),
+        "implement-task",
+        None,
+        DetailMode::Summary,
+        None,
+    )
+    .unwrap();
     assert!(
         v.get("goal").is_none(),
         "goal-less playbook must omit the goal key from the summary: {v}"
@@ -140,7 +147,7 @@ fn get_summary_omits_goal_key_when_absent() {
 fn get_unknown_is_error() {
     let dir = tempfile::tempdir().unwrap();
     seed(dir.path());
-    let err = playbook_get(dir.path(), "ghost", None, DetailMode::Full).unwrap_err();
+    let err = playbook_get(dir.path(), "ghost", None, DetailMode::Full, None).unwrap_err();
     assert!(
         matches!(err, apb_mcp::tools::ToolError::NotFound(_)),
         "expected NotFound, got {err:?}"
@@ -164,7 +171,7 @@ fn playbook_get_carries_the_diagram_of_the_yaml() {
     let playbook = apb_core::schema::Playbook::from_yaml(VALID).unwrap();
     let want = apb_core::diagram::mermaid(&playbook, &apb_core::scope::digest_str(VALID));
     for detail in [DetailMode::Summary, DetailMode::Full] {
-        let v = playbook_get(dir.path(), "implement-task", None, detail).unwrap();
+        let v = playbook_get(dir.path(), "implement-task", None, detail, None).unwrap();
         assert_eq!(
             v["diagram"].as_str(),
             Some(want.as_str()),

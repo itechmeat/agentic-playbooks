@@ -98,8 +98,9 @@ Run `apb init` in each project where you want to use playbooks. The MCP server d
 apb init            create the .apb structure (--standing-block yes|no, --subscriptions SPEC: answers without a terminal; --feedback-loop yes only by the person at a terminal, refused with 3 otherwise; --feedback-loop no anywhere; --json)
 apb setup           plan [--json] [--project DIR] [--replace-modified [NAME,...]] (read only, with a digest; also manual host steps, trackers and review helpers, required when installed); apply --plan DIGEST with the same options (exit 0 done, 1 failure, 2 plan changed, 3 refused, also inside a run step or for a bare --replace-modified without a terminal); remove
 apb hook stop       Claude Code's Stop hook (registered by apb setup apply, action register_hook): reads the hook JSON on stdin, prints {"decision":"block",...} once per session when the turn looked like a repeatable process and no playbook tool was used, else nothing; always exits 0; APB_SAVE_NUDGE=off silences it, APB_SAVE_NUDGE_MIN_STEPS and APB_SAVE_NUDGE_MIN_KINDS set its bounds (8, 3)
-apb list            playbooks and versions
-apb validate        validate playbooks, the profiles and scripts they reference, profile models, requires and connectors
+apb list            playbooks and versions (--scope global: the global store, no project needed)
+apb validate        validate playbooks, the profiles and scripts they reference, profile models, requires and connectors (--scope global: the global store, validated as global playbooks)
+apb update <id> <file>  a new version of an existing playbook, made current (--scope project|global; the base version's scripts are kept unless --scripts-dir gives the whole new tree; changed scripts wait for a person's apb trust approve --digest at a terminal)
 apb run <id>        run a playbook (--confirm-irreversible: consent without a terminal; --confirm-launch: a person's confirmation of a playbook that asks before an agent launches it; --remember: keep its params and instruction for this project; --notify / --no-notify: tell a person about its reviews, questions, pauses and end; --scope project|global: start a global playbook in this project)
 apb runs            list runs, marking those that need a look (apb runs <id> [--json]: one run with its execution mode and outcome; --items [--node N] [--state S]: one line per list item; --html <path|->: the report as one self-contained page; apb runs prune [--yes] [--json] [--playbook <id>]: remove old runs the retention settings no longer keep, a dry run without --yes)
 apb results <run>   a run's result snapshots by node, execution and item ([--node N] [--json]); show <run> r:<snapshot>/<entry> [--out FILE] prints one entry's stored text, re-verified; clean <run> [--dry-run] removes what no stamp names; also lists the claims each evidence session checked
@@ -115,10 +116,10 @@ apb publish         a run's publish gate: show the exact plan, approve it by its
 apb answer          answer an interactive node's pending question
 apb tasks           list or submit host tasks (host execution mode; --notes: findings and warnings)
 apb note            post a supervisor note to a run
-apb export          export a playbook version (YAML, layout, scripts) to a bundle file
+apb export          export a playbook version (YAML, layout, scripts) to a bundle file (--scope global: a global playbook)
 apb import          preview and import a playbook bundle into this project (--preview; --accept <bundle digest> without a terminal, else exit 3)
 apb trash           list deleted playbooks, restore one with its versions
-apb trust           list approvals (trust.json), revoke by digest or id, approve a version (--digest for imported scripts)
+apb trust           list approvals (trust.json), revoke by digest or id, approve a version (--digest for imported scripts, a person's at a terminal; agents only with policy.yaml trust.agent_script_approval: allow; never from a run step)
 apb profile         manage agent profiles
 apb connector       list or manage connectors (apb connector oauth <connector> [--account A] [--scope S]: a person's loopback consent that prints a refresh token once)
 apb detect          detect installed coding agents (--json)

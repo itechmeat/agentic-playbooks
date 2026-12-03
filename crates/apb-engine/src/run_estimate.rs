@@ -231,6 +231,20 @@ pub fn for_playbook(
     Ok(estimate(&[root.to_path_buf()], &target))
 }
 
+/// The estimate before a start of the resolved playbook `resolved` (a
+/// project's or a global one) in its execution root, with no run
+/// overrides: the pair a global start's budget check uses.
+pub fn for_resolved_playbook(
+    resolved: &ResolvedPlaybook,
+    execution: &str,
+) -> Result<RunEstimate, EngineError> {
+    let target = EstimateTarget::for_resolved(resolved, execution, &RunOverrides::default())?;
+    Ok(estimate(
+        std::slice::from_ref(&resolved.execution_root),
+        &target,
+    ))
+}
+
 /// One amount in a unit: one decimal below ten, whole above.
 fn in_unit(x: f64) -> f64 {
     if x < 10.0 {

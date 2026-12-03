@@ -9,6 +9,7 @@ const api = vi.hoisted(() => ({
   fetchProjects: vi.fn(() => Promise.resolve([])),
   fetchPlaybook: vi.fn(),
   fetchFit: vi.fn(() => Promise.resolve({})),
+  fetchVersions: vi.fn(() => Promise.resolve([] as unknown[])),
 }))
 vi.mock('../lib/api', () => api)
 const toast = vi.hoisted(() => ({ error: vi.fn(), success: vi.fn() }))

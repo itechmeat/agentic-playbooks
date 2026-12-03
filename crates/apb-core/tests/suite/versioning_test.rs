@@ -7,11 +7,11 @@ use apb_core::launch::floor::SaveChannel;
 use apb_core::profile_store::PlaybookOrigin;
 use apb_core::registry::{Registry, init_project};
 use apb_core::versioning::{
-    ImportProvenance, ImportedScripts, TrashEntry, VersioningError, create_patch_version,
-    create_run_patch_version, create_version, create_version_with_override, create_with_scripts,
-    delete_playbook, list_trash, next_minor_version, next_patch_version, read_provenance,
-    restore_from_trash, save_definition, save_definition_by, save_imported, save_layout,
-    version_diff,
+    ImportProvenance, ImportedScripts, PlaybookStore, SaveRequest, SaveScripts, TrashEntry,
+    VersioningError, create_patch_version, create_run_patch_version, create_version,
+    create_version_with_override, create_with_scripts, delete_playbook, list_trash,
+    next_minor_version, next_patch_version, read_provenance, restore_from_trash, save_definition,
+    save_definition_by, save_definition_in, save_imported, save_layout, version_diff,
 };
 
 const VALID: &str = include_str!("../fixtures/valid.yaml");
@@ -619,6 +619,9 @@ fn save_layout_rejects_invalid_yaml_and_unsafe_segments() {
 
 #[test]
 fn version_diff_detects_node_and_edge_changes() {
+    // The save publishes under the launch floor: in a config dir of its own,
+    // never one another test set and removes meanwhile.
+    let _cfg = crate::common::config_sandbox();
     let dir = tempfile::tempdir().unwrap();
     seed(dir.path());
 
@@ -893,6 +896,7 @@ fn every_version_write_leaves_a_diagram() {
         imported_at_ms: 1,
         scripts: Vec::new(),
         digest: String::new(),
+        update: None,
     };
     let saved = save_imported(
         dir.path(),
@@ -1050,4 +1054,367 @@ fn a_retried_draft_after_a_crash_is_completed_with_its_diagram() {
     fs::write(other.join("1.0.0/playbook.yaml"), "something else").unwrap();
     assert!(matches!(create("other"), Err(VersioningError::Conflict(_))));
     assert!(matches!(create("model"), Err(VersioningError::Conflict(_))));
+}
+
+// --- playbook-scope D2: the save path over a store -------------------------
+
+/// A playbook without an agent whose prompt names `who`, at `version`.
+fn dup_yaml(who: &str, version: &str) -> String {
+    format!(
+        "schema: 2\nid: dup\nname: Dup\nversion: {version}\nnodes:\n  - {{ id: start, type: start }}\n  - {{ id: note, type: prompt, prompt: \"{who}\" }}\n  - {{ id: done, type: finish, outcome: success }}\nedges:\n  - {{ from: start, to: note }}\n  - {{ from: note, to: done }}\n"
+    )
+}
+
+/// Writes `version` of playbook `id` under the store `parent` with `yaml`
+/// and the `scripts` (path, content), without moving `current`.
+fn put_version(parent: &Path, id: &str, version: &str, yaml: &str, scripts: &[(&str, &str)]) {
+    let vdir = parent.join("playbooks").join(id).join(version);
+    fs::create_dir_all(vdir.join("scripts")).unwrap();
+    fs::write(vdir.join("playbook.yaml"), yaml).unwrap();
+    for (path, content) in scripts {
+        fs::write(vdir.join("scripts").join(path), content).unwrap();
+    }
+}
+
+fn set_current(parent: &Path, id: &str, version: &str) {
+    fs::write(parent.join("playbooks").join(id).join("current"), version).unwrap();
+}
+
+fn current_of(parent: &Path, id: &str) -> String {
+    fs::read_to_string(parent.join("playbooks").join(id).join("current"))
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+fn versions_of(parent: &Path, id: &str) -> Vec<String> {
+    apb_core::registry::list_versions(&parent.join("playbooks").join(id)).unwrap()
+}
+
+/// A project holding `dup` 1.0.0 and the global store `dup` 1.1.0: the
+/// project, its store parent and the global store parent.
+fn dup_in_both() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    init_project(dir.path()).unwrap();
+    let project = dir.path().join(".apb");
+    put_version(&project, "dup", "1.0.0", &dup_yaml("project", "1.0.0"), &[]);
+    set_current(&project, "dup", "1.0.0");
+    let global = apb_core::store::global_playbooks_parent().unwrap();
+    put_version(&global, "dup", "1.1.0", &dup_yaml("global", "1.1.0"), &[]);
+    set_current(&global, "dup", "1.1.0");
+    (dir, project, global)
+}
+
+fn save_req(yaml: &str) -> SaveRequest<'_> {
+    SaveRequest {
+        yaml,
+        base_version: None,
+        version_override: None,
+        make_current: true,
+        channel: SaveChannel::Person,
+        scripts: SaveScripts::Carry,
+    }
+}
+
+#[test]
+fn a_global_save_moves_the_global_current_and_leaves_the_project_copy() {
+    let _cfg = crate::common::config_sandbox();
+    let (_dir, project, global) = dup_in_both();
+    let yaml = dup_yaml("global, repaired", "1.1.0");
+    let saved = save_definition_in(
+        &PlaybookStore::global(global.clone()),
+        "dup",
+        &save_req(&yaml),
+    )
+    .unwrap();
+    assert_eq!(saved.version, "1.2.0");
+    assert!(!saved.unchanged);
+    assert_eq!(current_of(&global, "dup"), "1.2.0");
+    let history = fs::read_to_string(
+        global
+            .join("playbooks/dup")
+            .join(apb_core::versioning::current::HISTORY_FILE),
+    )
+    .unwrap();
+    assert!(history.contains("1.2.0"), "{history}");
+    assert_eq!(current_of(&project, "dup"), "1.0.0");
+    assert_eq!(versions_of(&project, "dup"), ["1.0.0"]);
+    assert!(
+        !project
+            .join("playbooks/dup")
+            .join(apb_core::versioning::current::HISTORY_FILE)
+            .exists()
+    );
+}
+
+#[test]
+fn a_save_pinned_to_a_base_writes_on_that_base() {
+    let _cfg = crate::common::config_sandbox();
+    let dir = tempfile::tempdir().unwrap();
+    init_project(dir.path()).unwrap();
+    let project = dir.path().join(".apb");
+    put_version(
+        &project,
+        "dup",
+        "1.0.0",
+        &dup_yaml("one", "1.0.0"),
+        &[("a.sh", "echo a\n")],
+    );
+    put_version(&project, "dup", "1.1.0", &dup_yaml("two", "1.1.0"), &[]);
+    fs::create_dir_all(project.join("playbooks/dup/layouts")).unwrap();
+    fs::write(
+        project.join("playbooks/dup/layouts/1.0.0.yaml"),
+        "nodes: {}\n",
+    )
+    .unwrap();
+    set_current(&project, "dup", "1.1.0");
+    let yaml = dup_yaml("three", "1.0.0");
+    let saved = save_definition_in(
+        &PlaybookStore::project(dir.path()),
+        "dup",
+        &SaveRequest {
+            base_version: Some("1.0.0"),
+            make_current: false,
+            ..save_req(&yaml)
+        },
+    )
+    .unwrap();
+    assert_eq!(saved.version, "1.2.0");
+    let vdir = project.join("playbooks/dup/1.2.0");
+    assert_eq!(
+        fs::read_to_string(vdir.join("scripts/a.sh")).unwrap(),
+        "echo a\n"
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("playbooks/dup/layouts/1.2.0.yaml")).unwrap(),
+        "nodes: {}\n"
+    );
+    assert_eq!(current_of(&project, "dup"), "1.1.0");
+}
+
+/// A pinned save whose base stopped being `current` keeps its version,
+/// names it in the conflict, and approves nothing: not even scripts it
+/// carried unchanged from an approved base.
+#[test]
+fn a_pinned_save_does_not_move_a_current_that_moved() {
+    let _cfg = crate::common::config_sandbox();
+    let dir = tempfile::tempdir().unwrap();
+    init_project(dir.path()).unwrap();
+    let project = dir.path().join(".apb");
+    let script = [("check.sh", "exit 0\n")];
+    put_version(&project, "dup", "1.0.0", &dup_yaml("one", "1.0.0"), &script);
+    let trust_digest = |version: &str| {
+        apb_core::registry::Registry::open_dir(&project)
+            .unwrap()
+            .load("dup", Some(version))
+            .unwrap()
+            .trust_digest()
+            .unwrap()
+    };
+    apb_core::trust::TrustStore::load()
+        .approve(
+            &trust_digest("1.0.0"),
+            "dup",
+            apb_core::trust::OriginKind::LocallyApproved,
+        )
+        .unwrap();
+    put_version(&project, "dup", "1.1.0", &dup_yaml("two", "1.1.0"), &[]);
+    set_current(&project, "dup", "1.1.0");
+    let yaml = dup_yaml("three", "1.0.0");
+    let err = save_definition_in(
+        &PlaybookStore::project(dir.path()),
+        "dup",
+        &SaveRequest {
+            base_version: Some("1.0.0"),
+            ..save_req(&yaml)
+        },
+    )
+    .unwrap_err();
+    match &err {
+        VersioningError::CurrentMoved { kept, detail } => {
+            assert_eq!(kept, "1.2.0");
+            assert!(detail.contains("moved from 1.0.0 to 1.1.0"), "{detail}");
+        }
+        other => panic!("not current_moved: {other}"),
+    }
+    assert_eq!(current_of(&project, "dup"), "1.1.0");
+    assert!(
+        project
+            .join("playbooks/dup/1.2.0/scripts/check.sh")
+            .is_file()
+    );
+    assert!(!apb_core::trust::TrustStore::load().is_approved(&trust_digest("1.2.0")));
+}
+
+#[test]
+fn a_pinned_save_equal_to_its_base_is_unchanged_only_while_it_is_current() {
+    let _cfg = crate::common::config_sandbox();
+    let dir = tempfile::tempdir().unwrap();
+    init_project(dir.path()).unwrap();
+    let project = dir.path().join(".apb");
+    let one = dup_yaml("one", "1.0.0");
+    put_version(&project, "dup", "1.0.0", &one, &[]);
+    set_current(&project, "dup", "1.0.0");
+    let store = PlaybookStore::project(dir.path());
+    let pinned = SaveRequest {
+        base_version: Some("1.0.0"),
+        ..save_req(&one)
+    };
+    let saved = save_definition_in(&store, "dup", &pinned).unwrap();
+    assert_eq!(saved.version, "1.0.0");
+    assert!(saved.unchanged);
+
+    put_version(&project, "dup", "1.1.0", &dup_yaml("two", "1.1.0"), &[]);
+    set_current(&project, "dup", "1.1.0");
+    let err = save_definition_in(&store, "dup", &pinned).unwrap_err();
+    assert!(matches!(err, VersioningError::Conflict(_)), "{err}");
+    assert_eq!(versions_of(&project, "dup"), ["1.0.0", "1.1.0"]);
+    assert_eq!(current_of(&project, "dup"), "1.1.0");
+}
+
+#[test]
+fn a_pinned_save_of_a_deleted_playbook_writes_nothing() {
+    let _cfg = crate::common::config_sandbox();
+    let dir = tempfile::tempdir().unwrap();
+    init_project(dir.path()).unwrap();
+    let project = dir.path().join(".apb");
+    put_version(&project, "dup", "1.0.0", &dup_yaml("one", "1.0.0"), &[]);
+    set_current(&project, "dup", "1.0.0");
+    delete_playbook(dir.path(), "dup", 1_700_000_000_000).unwrap();
+    let yaml = dup_yaml("two", "1.0.0");
+    let err = save_definition_in(
+        &PlaybookStore::project(dir.path()),
+        "dup",
+        &SaveRequest {
+            base_version: Some("1.0.0"),
+            ..save_req(&yaml)
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, VersioningError::NotFound(_)), "{err}");
+    assert!(!project.join("playbooks/dup").exists());
+}
+
+#[test]
+fn an_agent_global_save_is_held_by_the_global_floor() {
+    let _cfg = crate::common::config_sandbox();
+    let (_dir, _project, global) = dup_in_both();
+    let store = PlaybookStore::global(global.clone());
+    let deny = dup_yaml("deny", "1.1.0").replace("nodes:", "agent_launch: deny\nnodes:");
+    save_definition_in(&store, "dup", &save_req(&deny)).unwrap();
+    let before = versions_of(&global, "dup");
+    let allow = dup_yaml("allow", "1.1.0").replace("nodes:", "agent_launch: allow\nnodes:");
+    let err = save_definition_in(
+        &store,
+        "dup",
+        &SaveRequest {
+            channel: SaveChannel::Agent,
+            ..save_req(&allow)
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            VersioningError::Launch(apb_core::launch::floor::FloorError::Loosened {
+                global: true,
+                ..
+            })
+        ),
+        "{err}"
+    );
+    assert_eq!(versions_of(&global, "dup"), before);
+}
+
+#[test]
+fn a_global_save_validates_with_the_global_origin() {
+    let _cfg = crate::common::config_sandbox();
+    let (dir, _project, global) = dup_in_both();
+    // The project holds profile `x`, so the project validation finds it.
+    fs::create_dir_all(dir.path().join(".apb/profiles/x")).unwrap();
+    let yaml = dup_yaml("bound", "1.1.0").replace(
+        "  - { id: done, type: finish, outcome: success }",
+        "  - { id: work, type: agent_task, prompt: \"do\", profile: { name: x, scope: project } }\n  - { id: done, type: finish, outcome: success }",
+    );
+    let err =
+        save_definition_in(&PlaybookStore::global(global), "dup", &save_req(&yaml)).unwrap_err();
+    match err {
+        VersioningError::Validation(issues) => {
+            assert!(issues.iter().any(|i| i.code == "V14"), "{issues:?}")
+        }
+        other => panic!("not a validation error: {other}"),
+    }
+}
+
+#[test]
+fn a_global_save_writes_the_diagram_and_the_sidecar() {
+    let _cfg = crate::common::config_sandbox();
+    let (_dir, _project, global) = dup_in_both();
+    let yaml = dup_yaml("drawn", "1.1.0");
+    let saved = save_definition_in(
+        &PlaybookStore::global(global.clone()),
+        "dup",
+        &save_req(&yaml),
+    )
+    .unwrap();
+    assert_eq!(saved.version, "1.2.0");
+    let pb = global.join("playbooks/dup");
+    assert_eq!(state_of(&pb.join("1.2.0")), DiagramState::Current);
+    let sidecar = apb_core::versioning::read_provenance_in(&pb, "1.2.0").unwrap();
+    assert_eq!(sidecar.created_by, "user");
+}
+
+#[test]
+fn a_save_without_scripts_removes_them_and_is_approved() {
+    let _cfg = crate::common::config_sandbox();
+    let dir = tempfile::tempdir().unwrap();
+    init_project(dir.path()).unwrap();
+    let project = dir.path().join(".apb");
+    let one = dup_yaml("one", "1.0.0");
+    put_version(&project, "dup", "1.0.0", &one, &[("check.sh", "exit 0\n")]);
+    set_current(&project, "dup", "1.0.0");
+    let saved = save_definition_in(
+        &PlaybookStore::project(dir.path()),
+        "dup",
+        &SaveRequest {
+            scripts: SaveScripts::None,
+            ..save_req(&dup_yaml("two", "1.0.0"))
+        },
+    )
+    .unwrap();
+    assert_eq!(saved.version, "1.1.0");
+    let scripts = project.join("playbooks/dup/1.1.0/scripts");
+    assert!(!scripts.exists() || fs::read_dir(&scripts).unwrap().next().is_none());
+    let digest = Registry::open(dir.path())
+        .unwrap()
+        .load("dup", Some("1.1.0"))
+        .unwrap()
+        .trust_digest()
+        .unwrap();
+    assert!(apb_core::trust::TrustStore::load().is_approved(&digest));
+    let sidecar =
+        apb_core::versioning::read_provenance_in(&project.join("playbooks/dup"), "1.1.0").unwrap();
+    assert!(sidecar.imported.is_none());
+}
+
+#[test]
+fn a_save_without_scripts_is_unchanged_only_when_the_current_has_none() {
+    let _cfg = crate::common::config_sandbox();
+    let dir = tempfile::tempdir().unwrap();
+    init_project(dir.path()).unwrap();
+    let project = dir.path().join(".apb");
+    let one = dup_yaml("one", "1.0.0");
+    put_version(&project, "dup", "1.0.0", &one, &[("check.sh", "exit 0\n")]);
+    set_current(&project, "dup", "1.0.0");
+    let store = PlaybookStore::project(dir.path());
+    let without = SaveRequest {
+        scripts: SaveScripts::None,
+        ..save_req(&one)
+    };
+    let saved = save_definition_in(&store, "dup", &without).unwrap();
+    assert!(!saved.unchanged);
+    assert_eq!(saved.version, "1.1.0");
+    let again = save_definition_in(&store, "dup", &without).unwrap();
+    assert!(again.unchanged);
+    assert_eq!(again.version, "1.1.0");
 }

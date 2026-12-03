@@ -142,26 +142,42 @@ pub(crate) fn confirm(question: &str) -> bool {
     matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
-/// Says how the version an import wrote gets approved: by its exact trust
-/// digest when it carries scripts, else like any untrusted version.
-pub(crate) fn print_approval_hint(root: &Path, id: &str, version: &str) {
-    let playbook_dir = apb_core::versioning::playbooks_dir(root).join(id);
+/// Says how the version `version` of playbook `id` (in `playbook_dir`, of
+/// `scope`) gets approved: by its exact trust digest when it carries
+/// scripts, else like any untrusted version. The version an import or an
+/// update with changed scripts wrote; the command names `--scope global`
+/// for a global playbook.
+pub(crate) fn print_approval_hint(
+    playbook_dir: &Path,
+    scope: apb_core::scope::Scope,
+    id: &str,
+    version: &str,
+) {
     let imported =
-        apb_core::versioning::read_provenance_in(&playbook_dir, version).and_then(|p| p.imported);
+        apb_core::versioning::read_provenance_in(playbook_dir, version).and_then(|p| p.imported);
     let (safe_id, safe_version) = (
         sanitize_for_terminal(id, 128),
         sanitize_for_terminal(version, 64),
     );
+    let scope_flag = match scope {
+        apb_core::scope::Scope::Project => "",
+        apb_core::scope::Scope::Global => " --scope global",
+    };
     match imported {
         Some(i) if !i.scripts.is_empty() => println!(
-            "{safe_id} @ {safe_version} carries scripts and does not run until approved by digest: \
-             review them, then run `apb trust approve {safe_id} --version {safe_version} --digest {}`",
-            i.digest
+            "{safe_id} @ {safe_version} carries scripts and does not run until a person approves them by digest: \
+             review them, then run `{}` at an interactive terminal",
+            apb_core::versioning::approval::person_command(
+                &safe_id,
+                scope,
+                &safe_version,
+                &sanitize_for_terminal(&i.digest, 80)
+            )
         ),
         _ => println!(
             "{safe_id} @ {safe_version} is untrusted until approved: review it, then run \
-             `apb trust approve {safe_id} --version {safe_version}`, \
-             or confirm it for one run with `apb run {safe_id} --version {safe_version}`"
+             `apb trust approve {safe_id}{scope_flag} --version {safe_version}`, \
+             or confirm it for one run with `apb run {safe_id}{scope_flag} --version {safe_version}`"
         ),
     }
 }

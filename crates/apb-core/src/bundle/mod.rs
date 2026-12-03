@@ -11,15 +11,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::content::sha256_hex;
+use crate::profile_store::PlaybookOrigin;
 use crate::registry::{Registry, RegistryError};
 use crate::versioning::{
-    ImportProvenance, ImportedScripts, Saved, ScriptEntry, VersioningError, canonical_definition,
-    playbooks_dir, sanitize_file_name, save_imported, save_layout,
+    ImportProvenance, ImportedScripts, PlaybookStore, Saved, ScriptEntry, UpdateOrigin, UpdateVia,
+    VersioningError, canonical_definition, sanitize_file_name, save_imported, save_imported_in,
+    save_layout,
 };
 
 pub use crate::versioning::BundleOrigin;
 pub use preview::{ImportPreview, ScriptsDiff, preview};
-pub use scripts::{BundleScript, ScriptsError};
+pub use scripts::{BundleScript, ScriptsError, read_scripts_dir};
 
 /// Errors for exporting/importing a playbook as a single file.
 #[derive(Debug, thiserror::Error)]
@@ -117,12 +119,28 @@ pub fn export_bundle(
     id: &str,
     version: Option<&str>,
 ) -> Result<PlaybookBundle, BundleError> {
-    let reg = Registry::open(root)?;
+    // A project without `.apb` is not found as `.apb`, as before.
+    Registry::open(root)?;
+    export_bundle_in(&PlaybookStore::project(root), id, version)
+}
+
+/// [`export_bundle`] of a playbook of any store: the bundle's
+/// `origin.scope` is the store's (`project` or `global`).
+pub fn export_bundle_in(
+    store: &PlaybookStore,
+    id: &str,
+    version: Option<&str>,
+) -> Result<PlaybookBundle, BundleError> {
+    let reg = Registry::open_dir(&store.parent)?;
     let loaded = reg.load(id, version)?;
-    let version_dir = playbooks_dir(root).join(id).join(&loaded.version);
+    let version_dir = reg.version_dir(id, &loaded.version);
     let scripts = scripts::export_scripts(&version_dir)?;
     let yaml = canonical_definition(&loaded.yaml, id, &loaded.version)?;
     let digest = crate::scope::definition_digest(&yaml, &version_dir)?;
+    let scope = match store.origin {
+        PlaybookOrigin::Project => "project",
+        PlaybookOrigin::Global => "global",
+    };
     Ok(PlaybookBundle {
         apb_bundle: BUNDLE_SCHEMA,
         id: id.to_string(),
@@ -132,11 +150,66 @@ pub fn export_bundle(
         scripts,
         origin: Some(BundleOrigin {
             digest,
-            scope: "project".to_string(),
+            scope: scope.to_string(),
             apb_version: env!("CARGO_PKG_VERSION").to_string(),
             exported_at_ms: crate::clock::now_ms_u64(),
         }),
     })
+}
+
+/// Writes an update of playbook `id` in `store` whose script tree changed:
+/// `yaml` with exactly `scripts` (the whole new tree, each path relative to
+/// `scripts/`) as a new version on `base`, the version `current` named when
+/// the update read it, made current while it still names it. The update
+/// becomes a bundle apb assembles (format 2, no version, no layout, no
+/// origin), checked like the import of a file before anything is written,
+/// and written by the import path: the version records that bundle's
+/// import (`bundle_digest` over its canonical JSON, no file name) with
+/// `imported.update` naming the channel `via` and `base`, and runs only
+/// after an approval of its exact digest, whoever wrote it.
+pub fn update_with_scripts(
+    store: &PlaybookStore,
+    id: &str,
+    yaml: &str,
+    base: &str,
+    scripts: Vec<BundleScript>,
+    via: UpdateVia,
+) -> Result<Saved, BundleError> {
+    let bundle = PlaybookBundle {
+        apb_bundle: BUNDLE_SCHEMA,
+        id: id.to_string(),
+        version: String::new(),
+        playbook: yaml.to_string(),
+        layout: None,
+        scripts,
+        origin: None,
+    };
+    let checked = check_bundle(&bundle)?;
+    let provenance = ImportProvenance {
+        bundle_digest: bundle.digest(None)?,
+        file_name: None,
+        source_id: bundle.id.clone(),
+        source_version: bundle.version.clone(),
+        source: None,
+        imported_at_ms: crate::clock::now_ms_u64(),
+        scripts: checked.files.iter().map(ScriptEntry::of).collect(),
+        digest: String::new(),
+        update: Some(UpdateOrigin {
+            by: via.as_str().to_string(),
+            base_version: base.to_string(),
+        }),
+    };
+    Ok(save_imported_in(
+        store,
+        id,
+        yaml,
+        Some(base),
+        checked.version_override,
+        true,
+        ImportedScripts::Bundle(&checked.files),
+        &provenance,
+        via.save_channel(),
+    )?)
 }
 
 /// Imports a bundle into a project: creates a NEW playbook version under its
@@ -193,6 +266,7 @@ pub fn import_bundle(
             ImportedScripts::CarryCurrent => Vec::new(),
         },
         digest: String::new(),
+        update: None,
     };
     let saved = save_imported(
         root,

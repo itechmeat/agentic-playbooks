@@ -49,6 +49,58 @@ pub struct PlaybookGetArgs {
     /// it spends, from comparable past runs in this workspace. Read-only.
     #[serde(default)]
     pub estimate: Option<bool>,
+    /// Definition scope: "project" (default) or "global".
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct PlaybookListArgs {
+    /// workspace_id of another workspace (spec 7). None - the current one.
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// Definition scope: "project" (default) or "global".
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PlaybookValidateArgs {
+    pub id: String,
+    /// workspace_id of another workspace (spec 7). None - the current one.
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// Definition scope: "project" (default) or "global".
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PlaybookUpdateArgs {
+    pub id: String,
+    pub yaml: String,
+    /// Definition scope: "project" (default) or "global".
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Files to write over the base version's scripts, the others are kept.
+    #[serde(default)]
+    pub scripts: Option<Vec<ScriptArg>>,
+    /// Paths of the base version's scripts to delete.
+    #[serde(default)]
+    pub remove_scripts: Option<Vec<String>>,
+}
+
+/// One script of `playbook_update`'s `scripts`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ScriptArg {
+    /// Relative to the version's scripts/ directory: check.sh is the file a
+    /// node names scripts/check.sh.
+    pub path: String,
+    /// The file's text (UTF-8).
+    pub content: String,
+    /// Whether the file is executable; absent means false.
+    #[serde(default)]
+    pub executable: Option<bool>,
 }
 
 /// An argument with only an optional workspace - for read tools without any
@@ -887,10 +939,13 @@ pub struct PlaybookApproveArgs {
     /// Definition scope: "project" (default) or "global".
     #[serde(default)]
     pub scope: Option<String>,
-    /// The exact trust digest being approved. Required for a version an
-    /// import wrote with scripts (the refusal `digest_required` names it and
-    /// lists the scripts to show the user first); a digest that is not the
-    /// version's content now is refused with `digest_mismatch`.
+    /// The exact trust digest being approved. A version an import or an
+    /// update wrote with scripts is a person's to approve
+    /// (`script_approval_needs_a_person` names the command), unless the
+    /// machine lets agents approve scripts; then this digest is required
+    /// (the refusal `digest_required` names it and lists the scripts to
+    /// show the user first). A digest that is not the version's content now
+    /// is refused with `digest_mismatch`.
     #[serde(default)]
     pub digest: Option<String>,
 }

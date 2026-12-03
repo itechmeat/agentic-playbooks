@@ -67,6 +67,7 @@ policy to the host agent and its administrators (see "Host agent settings" below
 | Unattended mode (`apb run --unattended`), `human_review.unattended` | 4 Gates | Enforced | A run nobody attends fails at once (`hitl_required`) at every review, publish gate and question that declares no unattended outcome, without taking a failure route, and fails `budget_exhausted` where an attended run would pause for its budget. A review may declare `unattended: { decide: <option> }`, journaled with `decided_by: unattended` and never counted as a person's consent (nor is a `decided_by` this apb does not know); the validator refuses an option that reaches an irreversible or secret step before the next gate, over edges and failure handlers (V142), and the run checks it again. An unattended review never waits: a decision lost to a crash is made on resume, one that cannot be recorded fails the run. A publish gate has no unattended outcome. Host execution and supervised modes are refused at start, and so is an unattended start from a run step of an attended run (a person, CI, an agent session or a step of an unattended run may choose the mode; a run step is recognized by its environment, as for every run-step refusal, so this keeps a cooperating step from choosing it by mistake). The mode grants no consent: irreversible starts and the launch policy are unchanged. See CI.md "Unattended runs". |
 | `judge` nodes and edges | 4 Gates | Model-decided | A decision model answers typed questions and routes; thresholds are declared, failures take `on_unavailable`. |
 | Trust digests (playbook, profile bundle, connector, account) | 4 Gates | Enforced | A changed playbook, profile, skill or connector drops its approval; MCP starts are refused until a person approves or acknowledges. |
+| Scripts an import or an update wrote, `trust:` in `policy.yaml` | 4 Gates | Enforced (run gate, approval) | Such a version runs only after an approval that names its exact digest (`imported_scripts_require_approval`, which `acknowledge_untrusted` does not bypass). The approval is a person's, at an interactive terminal after typing the playbook's id; an agent is refused `script_approval_needs_a_person` unless the machine's `trust.agent_script_approval` is `allow`, and a run step never approves. A version whose import record does not read waits too. See "Who approves scripts" below. |
 | Run gate (`lifecycle`, `requires`) | 4 Gates | Enforced | Drafts are refused, requirements must be met, sub-playbook pins must match. |
 | `goal.criteria` | 4 Gates | Reported, enforce opt-in | At the finish node, `script` criteria (under the version's `scripts/`, run in the run's working tree, exit 0 passes; a run-directory copy changed after the start is not run and reads as `error`) and `marker` criteria (a literal string in the finish answer or any node's latest output) are checked and journaled as `goal_checked`; `manual` criteria are listed as a checklist for a person. With `goal.enforce: true` a failed script or marker criterion fails the run. |
 | `effects: [irreversible]` (playbook, node, any sub-playbook, or a granted connector function flagged `irreversible: true`) | 5 Release | Enforced (engine, at run start; patch and resume guarded) | A run whose tree declares `irreversible` (the playbook's own effects, its nodes', every sub-playbook's recursively, and every connector function flagged `irreversible: true` that a node is granted) starts only with an explicit consent, recorded in the run manifest as `consent: { irreversible: true, by: ..., sources: [...] }`. Who consents: an MCP host that passes `confirm_irreversible` on `playbook_run`, `playbook_execute_plan` or `run_resume` after asking the person (`by: mcp` or `mcp:<client>`); a person answering `y` to the `[y/N]` question `apb run` asks at an interactive terminal (`cli`) or a script author writing `--confirm-irreversible=<consent_nonce>` (`cli_flag`); a person confirming the dashboard's Run dialog (`dashboard`). A CLI start from inside a run (`APB_RUN_ID` set, as in an agent or script step) cannot consent at all: the terminal question is not asked and the flag is refused, since a step that read the refusal could echo its nonce; the refusal names the parent run and points at the host (MCP `confirm_irreversible` after asking the person). No apb path forwards a consent to a nested start through the environment; `apb run --supervise` hands its own consent to its drive process in a private, single-use handoff file (never on its command line), outside any run. Without it the start is refused before anything is written (`irreversible_requires_confirmation`, with the `sources` and a `consent_nonce`). The consent is bound to what was shown: the confirmation echoes the nonce (a hash of the trust digests of the playbook and every pinned sub-playbook, and the sorted sources), and a tree that changed since, a sub-playbook included, is refused again; a bare `true` (and, on MCP, `acknowledge_untrusted: true` alone) is accepted for one release with a deprecation note. `acknowledge_untrusted` answers trust only; a trust refusal of an irreversible tree names its irreversible sources and nonce too, so the host asks one question. Every start path checks it (the engine again in run preparation, so no start skips it); a supervisor patch may not add a source the run's consent does not cover or point a consented sub-playbook node at another playbook (`patch_rejected`, `irreversible_requires_confirmation`); the engine refuses a resume of an irreversible run whose manifest records no covering consent, whatever starts it; a resume asks once for a run with no valid consent (one an older apb started, or a directory apb did not create here), and the consent is then written into its manifest. A sub-playbook inherits its parent's consent (`inherited_from`) only for a node that consent covered. The dashboard API trusts its authenticated caller: any holder of the dashboard token can send `confirm_irreversible`, so a trigger or an event bridge is refused only because it does not. A shipping-looking step that declares nothing is V90 (a warning), not a consent source. `apb eval` never runs such a playbook at all (V81, docs/EVALS.md), and `playbook_trial` refuses it (`trial_forbidden_irreversible`). |
@@ -678,6 +679,94 @@ session and is not checked. An older apb never checks billed use: one
 without launch policies ignores `policy.yaml`, and one with them refuses
 agent launches on a machine whose file has a `billing:` section (an unknown
 section, see "Fail closed" above) until it is upgraded.
+
+## Who approves scripts
+
+A version whose scripts an `apb import` or a playbook update wrote carries
+code nobody on this machine vouched for. It runs only after an approval that
+names the exact trust digest of its content (the YAML and every script), and
+every start, trial and child of it is refused
+`imported_scripts_require_approval` until then; `acknowledge_untrusted` does
+not stand in for it, and a script changed after the approval needs a new
+one. The rule is the same however the scripts got there, an import of a
+bundle file or an update through MCP or the CLI.
+
+By default only a person approves such scripts:
+
+| Channel | Approves the scripts | Recorded as |
+|---|---|---|
+| `apb trust approve <id> [--scope global] --version <v> --digest <d>` at an interactive terminal outside a run step, after the scripts are shown and the playbook's id is typed | yes | the person's (`locally_approved`) |
+| MCP `playbook_approve`, `apb trust approve` without an interactive terminal | no: refused `script_approval_needs_a_person` with the digest, the scripts and the command above; with `trust.agent_script_approval: allow`, yes, by the digest | the agent's (`agent_generated`) |
+| `apb trust approve` or MCP `playbook_approve` inside a run step (`APB_RUN_ID` or `APB_HOST_TASK` set) | no, whatever the setting: refused as a run step, like every person's decision | |
+| The dashboard | no: it shows the command | |
+
+**What the rule guards against.** Like the launch floors and the signed
+stores, it guards against mistakes and against agents acting through apb's
+surfaces (MCP tools, the CLI, a run step). It does not guard against a
+process that already has your shell and filesystem: such a process can
+run the scripts itself, without apb, or write the trust store, a sidecar
+or a `policy.yaml` directly, and no rule inside apb can hold it. The typed
+id is the person signal every person-only command in apb uses (`apb
+review`, `apb publish approve`, `apb trigger`, `apb connector approve`): a
+program that drives your terminal can type it too, and such a program
+already has your shell. Without a terminal, `apb trust approve` of any
+version is an agent's approval and is recorded as `agent_generated`.
+
+**The invariant.** A version whose scripts need a digest approval runs only
+after an approval of that exact digest, recorded through a person's
+channel, or through an agent's channel where the machine's own policy
+allows it; a run step never approves. Nothing else clears the wait: a save
+on top of the version keeps its import record (and is refused when that
+record cannot be read and the version is not approved), moving `current`,
+`apb make-global`, the trash and a bundle export carry the record along,
+`acknowledge_untrusted` does not stand in for it, and a script edited after
+the approval changes the digest. An approval already recorded for the same
+digest counts, whoever recorded it; `apb trust revoke` takes it back.
+
+**A record that cannot be read waits.** Whether a version waits is read from
+its sidecar (`meta/<version>.yaml`). A sidecar that exists and does not
+read, or that says `created_by: import` without its `imported` record, is
+treated as a record listing scripts: the version waits for a digest
+approval and shows its scripts as they are now. A version with no sidecar
+at all keeps the rule of a playbook written by hand (an ordinary approval
+or an acknowledgement); removing the file is a filesystem act outside what
+the rule guards against.
+
+A machine that runs agents with full autonomy can let them approve such
+scripts in its `policy.yaml`:
+
+```yaml
+trust:
+  agent_script_approval: deny       # allow | deny (default deny)
+```
+
+- `allow` lets an agent approve them by naming their digest; the approval is
+  recorded as the agent's, never as a person's, and the answer of a
+  `playbook_update` with changed scripts then says the agent may approve.
+- A project's file may only narrow it: its `deny` takes back the machine's
+  `allow`, and its `allow` changes nothing. A file that does not read, the
+  machine's or the project's, denies. `apb doctor` shows the setting on its
+  policy line.
+- The machine's file is the one in the default config dir
+  (`~/.config/apb/policy.yaml`). An agent whose config dir is redirected
+  away from it (`APB_CONFIG_DIR`, `XDG_CONFIG_HOME` or `HOME`) is held to
+  that file too, as the launch check holds a redirected agent channel:
+  `allow` in the redirected dir counts only where the default dir's file
+  allows it as well, and a default dir that cannot be named or whose file
+  does not read denies. A variable is not how this setting is changed.
+- A run step never approves, whatever the setting.
+- Approvals already recorded keep their effect: the setting decides who may
+  record an approval, never whether a recorded one counts, so an approval an
+  agent recorded before this rule (apb 1.0.0 let it) still lets
+  that exact content run. Revoke it with `apb trust revoke <digest>` to ask a
+  person again.
+
+**Older binaries.** apb 1.0.0 reads `policy.yaml` strictly and does not know
+the `trust:` section, so where a `policy.yaml` (the machine's or a
+project's) holds it, apb 1.0.0 fails the whole file: it refuses agent launches (`policy_file_invalid`, see "Fail
+closed" above) and creates no default notification subscription until it is
+upgraded; the dashboard and a terminal still launch, with a warning. apb
+1.0.0 lets an agent approve scripts whatever the file says.
 
 ## External data runs
 

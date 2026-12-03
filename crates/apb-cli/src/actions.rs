@@ -32,10 +32,6 @@ pub(crate) fn lines(actions: &RunActions) -> Vec<String> {
         out.push(format!("next: {}", text(&a.reason)));
         match render(a, &BTreeMap::new()) {
             Some(cmd) => out.push(format!("  $ {}", sanitize_command(&cmd.line()))),
-            // The CLI has no update of a playbook.
-            None if a.code == ActionCode::PatchPlaybook => {
-                out.push("  (MCP playbook_update, or the dashboard's editor)".into())
-            }
             None => out.push("  (the run's supervisor takes this)".into()),
         }
         if let Some(r) = a.caller_refusal {
@@ -646,12 +642,24 @@ mod tests {
         }
     }
 
-    /// The patch has no command, and its line names where it is taken
-    /// instead of calling it the supervisor's.
+    /// The patch prints its `apb update` line like every action, its file a
+    /// placeholder the person writes.
     #[test]
-    fn a_patch_action_is_not_labelled_a_supervisors() {
-        let mut patch = action(ActionCode::PatchPlaybook, "r-1", Some("check"), vec![]);
-        patch.reason = "patch the playbook `p`".into();
+    fn a_patch_action_prints_its_update_command() {
+        let given = |name: &str, value: &str| ActionArg {
+            name: name.into(),
+            value: ArgValue::Given {
+                value: value.into(),
+            },
+            required: true,
+        };
+        let mut patch = action(
+            ActionCode::PatchPlaybook,
+            "r-1",
+            Some("check"),
+            vec![given("id", "p"), given("scope", "global"), supplied("yaml")],
+        );
+        patch.reason = "patch the global playbook `p`".into();
         let actions = RunActions {
             observed_at_ms: 0,
             status: apb_engine::state::RunStatus::Failed,
@@ -665,8 +673,8 @@ mod tests {
         assert_eq!(
             out,
             [
-                "next: patch the playbook `p`",
-                "  (MCP playbook_update, or the dashboard's editor)"
+                "next: patch the global playbook `p`",
+                "  $ apb update --scope=global p '<file>'"
             ]
         );
     }

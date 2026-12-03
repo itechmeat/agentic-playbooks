@@ -51,8 +51,8 @@ use serde::Serialize;
 
 use super::error::VersioningError;
 use super::sidecar::{
-    check_trial_record, read_current_pointer, read_provenance_in, supersede_candidate_locked,
-    update_trial_in, written_digest,
+    check_trial_record, import_record_in, read_current_pointer, read_provenance_in,
+    supersede_candidate_locked, update_trial_in, written_digest,
 };
 use crate::candidate_pointer::{
     CANDIDATE_LOCK_FILE, OUTCOME_PROMOTED, clear_candidate_if, read_candidate,
@@ -519,9 +519,7 @@ fn plan(
     if !writes_target && !target.join("playbook.yaml").is_file() {
         return Err(MoveError::NotFound(format!("{id}@{}", req.to)));
     }
-    if let Some(run) = crate::versioning::sidecar::read_provenance_in(playbook_dir, req.to)
-        .and_then(|p| p.external_data_run)
-    {
+    if let Some(run) = read_provenance_in(playbook_dir, req.to).and_then(|p| p.external_data_run) {
         return Err(MoveError::ExternalDataRun {
             version: req.to.to_string(),
             run,
@@ -601,13 +599,11 @@ fn workspace_root(playbook_dir: &Path) -> PathBuf {
     }
 }
 
-/// Whether `version` was imported with scripts and its content now is not
-/// approved: the same rule the run gate applies.
+/// Whether `version` holds scripts an import or an update wrote (or a
+/// record that cannot be told) and its content now is not approved: the
+/// same rule the run gate applies.
 fn awaits_approval(playbook_dir: &Path, version: &str) -> bool {
-    let imported_scripts = read_provenance_in(playbook_dir, version)
-        .and_then(|p| p.imported)
-        .is_some_and(|i| !i.scripts.is_empty());
-    imported_scripts
+    import_record_in(playbook_dir, version).holds()
         && !written_digest(&playbook_dir.join(version))
             .is_ok_and(|d| crate::trust::TrustStore::load().is_approved(&d))
 }
