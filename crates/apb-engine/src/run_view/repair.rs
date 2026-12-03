@@ -21,9 +21,6 @@ use super::RunView;
 /// last ones, where a script prints why it failed.
 pub const REPAIR_OUTPUT_MAX_BYTES: usize = 4096;
 
-/// Why a global run's playbook cannot be patched by this apb version.
-pub const WHY_NOT_GLOBAL: &str = "a global playbook cannot be updated by this apb version; rerun or resume it, or ask the person to change it";
-
 /// Why a run whose journal does not read whole is not patched: its scope
 /// is unknown.
 pub const WHY_NOT_UNREADABLE: &str = "the run's journal does not read whole, so apb cannot tell whether its playbook is a project or a global one; ask the person before changing or starting it again";
@@ -61,9 +58,10 @@ pub struct RepairView {
     /// The run's params, sensitive values redacted; `null` when the run's
     /// `run.yaml` does not read.
     pub params: Option<BTreeMap<String, String>>,
-    /// Whether the driver may patch the playbook (a project playbook whose
-    /// id is not reserved for the playbooks apb ships, in a run that did
-    /// not read external data).
+    /// Whether the driver may patch the playbook (a project or a global
+    /// playbook whose id is not reserved for the playbooks apb ships, in a
+    /// run that did not read external data, whose scope is known): it is
+    /// patched where it lives, with `scope`.
     pub patchable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
@@ -131,9 +129,8 @@ impl RunView {
         let why_not = match scope {
             _ if crate::external_data::is_flagged(run_dir) => Some(WHY_NOT_EXTERNAL_DATA),
             _ if apb_core::bundled::is_reserved_id(&playbook_id) => Some(WHY_NOT_SHIPPED),
-            RunScope::Global => Some(WHY_NOT_GLOBAL),
             RunScope::Unreadable => Some(WHY_NOT_UNREADABLE),
-            RunScope::Project => None,
+            RunScope::Project | RunScope::Global => None,
         };
         Some(RepairView {
             status: failed.as_ref().map(|(_, s)| s.as_str().to_string()),
@@ -150,7 +147,7 @@ impl RunView {
             }
             .to_string(),
             params: None,
-            patchable: scope == RunScope::Project && why_not.is_none(),
+            patchable: why_not.is_none(),
             why_not: why_not.map(str::to_string),
         })
     }
@@ -358,13 +355,13 @@ mod tests {
     }
 
     #[test]
-    fn repair_of_a_global_run_is_not_patchable() {
+    fn repair_of_a_global_run_is_patchable() {
         let mut events = stopped_at_check("p", "gate refused");
         events.insert(1, global_origin());
         let repair = Run::new(events).repair().unwrap();
         assert_eq!(repair.scope, "global");
-        assert!(!repair.patchable);
-        assert_eq!(repair.why_not.as_deref(), Some(WHY_NOT_GLOBAL));
+        assert!(repair.patchable);
+        assert_eq!(repair.why_not, None);
     }
 
     /// A run that read external data does not steer a playbook change,

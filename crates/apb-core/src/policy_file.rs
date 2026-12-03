@@ -3,9 +3,11 @@
 //! so it lives beside `config.yaml` instead of inside it: an older apb
 //! never opens it and loads its config exactly as before.
 //!
-//! Three sections: `notify:`, the filters of a default notification
+//! Its sections: `notify:`, the filters of a default notification
 //! subscription, `launch:`, the launch policy of agents
-//! ([`crate::launch`]), and `billing:`, billed use ([`crate::billing`]):
+//! ([`crate::launch`]), `billing:`, billed use ([`crate::billing`]),
+//! `runs:`, `health:`, `unattended:`, and `trust:`, who may approve the
+//! scripts an import or an update wrote ([`trust`]):
 //!
 //! ```yaml
 //! notify:
@@ -23,6 +25,8 @@
 //! unattended:
 //!   after_attended_successes: 3          # the least attended successes before a playbook runs alone
 //!   waive_probation: false               # machine file only: no probation on this machine
+//! trust:
+//!   agent_script_approval: deny          # allow lets an agent approve scripts (default deny)
 //! ```
 //!
 //! The machine file sets them; a project file may only narrow them. The
@@ -41,6 +45,10 @@ use crate::launch::policy::LaunchPolicy;
 use crate::notify::FinishOutcome;
 use crate::registry::is_safe_segment;
 
+pub mod trust;
+
+pub use trust::AgentScriptApproval;
+
 /// The file name, in the machine config dir and in a project's `.apb/`.
 pub const POLICY_FILE: &str = "policy.yaml";
 
@@ -57,6 +65,7 @@ pub struct PolicyFile {
     pub runs: RunsSection,
     pub health: HealthSection,
     pub unattended: UnattendedSection,
+    pub trust: trust::TrustSection,
 }
 
 /// The `health:` section: which playbooks with a `health:` block this
@@ -489,6 +498,22 @@ impl Policies {
         }
     }
 
+    /// Whether an agent may approve the scripts an import or an update
+    /// wrote: the machine's `trust.agent_script_approval` (`deny` when it
+    /// sets none), narrowed by the project's (the stricter wins, so a
+    /// project's `allow` changes nothing).
+    pub fn agent_script_approval(&self) -> AgentScriptApproval {
+        let base = self
+            .machine
+            .trust
+            .agent_script_approval
+            .unwrap_or(AgentScriptApproval::Deny);
+        self.project
+            .trust
+            .agent_script_approval
+            .map_or(base, |p| p.max(base))
+    }
+
     /// Whether this machine waives probation: the machine file's flag only
     /// (a project file that sets it does not read).
     pub fn waives_probation(&self) -> bool {
@@ -530,6 +555,50 @@ impl Policies {
                     .collect()
             })
             .unwrap_or_default()
+    }
+}
+
+/// [`Policies::agent_script_approval`] for an agent working in the
+/// workspace at `root` (`None`: no workspace), under this machine's file.
+/// Every caller is an agent's channel (a person's approval never reads the
+/// setting), so a config dir redirected away from the default one
+/// (`APB_CONFIG_DIR`, `XDG_CONFIG_HOME` or `HOME`,
+/// [`crate::config::config_dir_redirected`]) is held to the default one's
+/// file too, as the launch check holds a redirected agent channel: the
+/// stricter of the two holds, so `allow` there counts only when the default
+/// config dir's file allows it as well, and a default dir that cannot be
+/// named or a file there that does not read denies. A variable is not how
+/// this setting is changed.
+pub fn agent_script_approval(root: Option<&Path>) -> AgentScriptApproval {
+    let here = agent_script_approval_with(root, machine_path().as_deref());
+    if !crate::config::config_dir_redirected() {
+        return here;
+    }
+    match crate::config::default_config_dir() {
+        Some(default) => here.max(agent_script_approval_with(
+            root,
+            Some(&default.join(POLICY_FILE)),
+        )),
+        None => AgentScriptApproval::Deny,
+    }
+}
+
+/// [`agent_script_approval`] with the machine file read from `machine`
+/// (`None`: none). Each file is read on its own, and one that is present
+/// and does not read denies, since it may have said so.
+pub fn agent_script_approval_with(
+    root: Option<&Path>,
+    machine: Option<&Path>,
+) -> AgentScriptApproval {
+    let machine = machine.map_or(Ok(PolicyFile::default()), |p| {
+        read(p, PolicySource::Machine)
+    });
+    let project = root.map_or(Ok(PolicyFile::default()), |r| {
+        read(&project_path(r), PolicySource::Project)
+    });
+    match (machine, project) {
+        (Ok(machine), Ok(project)) => Policies { machine, project }.agent_script_approval(),
+        _ => AgentScriptApproval::Deny,
     }
 }
 
@@ -647,6 +716,7 @@ fn summary(file: &PolicyFile) -> String {
     if let Some(p) = &file.health.playbooks {
         sets.push(format!("health.playbooks [{}]", p.join(", ")));
     }
+    sets.extend(file.trust.describe());
     if sets.is_empty() {
         "valid, sets nothing".into()
     } else {
@@ -839,5 +909,146 @@ mod health_tests {
             "{}",
             summary(&p.machine)
         );
+    }
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::*;
+
+    fn file(value: Option<AgentScriptApproval>) -> PolicyFile {
+        PolicyFile {
+            trust: trust::TrustSection {
+                agent_script_approval: value,
+            },
+            ..PolicyFile::default()
+        }
+    }
+
+    fn both(m: Option<AgentScriptApproval>, p: Option<AgentScriptApproval>) -> AgentScriptApproval {
+        Policies {
+            machine: file(m),
+            project: file(p),
+        }
+        .agent_script_approval()
+    }
+
+    #[test]
+    fn the_default_is_deny_and_a_project_only_narrows() {
+        use AgentScriptApproval::{Allow, Deny};
+        assert_eq!(both(None, None), Deny);
+        assert_eq!(both(Some(Allow), None), Allow);
+        assert_eq!(both(Some(Allow), Some(Deny)), Deny);
+        // A project's `allow` never loosens the machine's setting.
+        assert_eq!(both(None, Some(Allow)), Deny);
+        assert_eq!(both(Some(Deny), Some(Allow)), Deny);
+    }
+
+    #[test]
+    fn the_section_reads_strictly_and_a_damaged_file_denies() {
+        let parsed = parse("trust:\n  agent_script_approval: allow\n").unwrap();
+        assert_eq!(
+            parsed.trust.agent_script_approval,
+            Some(AgentScriptApproval::Allow)
+        );
+        // The doctor's policy line names it.
+        assert!(
+            summary(&parsed).contains("trust.agent_script_approval allow"),
+            "{}",
+            summary(&parsed)
+        );
+        assert!(parse("trust:\n  agent_script_approval: ask\n").is_err());
+        assert!(parse("trust:\n  agent_scripts: allow\n").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let machine = dir.path().join("policy.yaml");
+        std::fs::write(&machine, "trust:\n  agent_script_approval: allow\n").unwrap();
+        let project = dir.path().join("p");
+        std::fs::create_dir_all(project.join(".apb")).unwrap();
+        assert_eq!(
+            agent_script_approval_with(Some(&project), Some(&machine)),
+            AgentScriptApproval::Allow
+        );
+        std::fs::write(project.join(".apb/policy.yaml"), "trust: [").unwrap();
+        assert_eq!(
+            agent_script_approval_with(Some(&project), Some(&machine)),
+            AgentScriptApproval::Deny,
+            "a project file that does not read denies"
+        );
+        std::fs::write(&machine, "trust:\n  unknown: 1\n").unwrap();
+        assert_eq!(
+            agent_script_approval_with(None, Some(&machine)),
+            AgentScriptApproval::Deny,
+            "a machine file that does not read denies"
+        );
+    }
+
+    /// Points the default config dir (a test build's
+    /// `APB_TEST_DEFAULT_CONFIG_DIR`) at `dir` until drop.
+    struct DefaultDir(Option<std::ffi::OsString>);
+
+    impl DefaultDir {
+        fn at(dir: &Path) -> Self {
+            let prior = std::env::var_os("APB_TEST_DEFAULT_CONFIG_DIR");
+            // SAFETY: under the env test lock the caller holds.
+            unsafe { std::env::set_var("APB_TEST_DEFAULT_CONFIG_DIR", dir) };
+            DefaultDir(prior)
+        }
+    }
+
+    impl Drop for DefaultDir {
+        fn drop(&mut self) {
+            // SAFETY: still under the caller's env test lock.
+            unsafe {
+                match &self.0 {
+                    Some(v) => std::env::set_var("APB_TEST_DEFAULT_CONFIG_DIR", v),
+                    None => std::env::remove_var("APB_TEST_DEFAULT_CONFIG_DIR"),
+                }
+            }
+        }
+    }
+
+    /// A config dir redirected away from the default one is held to the
+    /// default one's file too: its `allow` counts only where the default
+    /// one allows as well, and a default file that does not read denies.
+    /// Without a redirect the config dir's own file decides.
+    #[test]
+    fn a_redirected_config_dir_is_held_to_the_default_ones_setting() {
+        use AgentScriptApproval::{Allow, Deny};
+        const ALLOW: &str = "trust:\n  agent_script_approval: allow\n";
+        let _cfg = crate::test_config();
+        let here = machine_path().unwrap();
+        let default = tempfile::tempdir().unwrap();
+        let default_file = default.path().join(POLICY_FILE);
+        let _default = DefaultDir::at(default.path());
+        assert!(crate::config::config_dir_redirected());
+
+        std::fs::write(&here, ALLOW).unwrap();
+        assert_eq!(
+            agent_script_approval(None),
+            Deny,
+            "the default config dir sets nothing"
+        );
+        std::fs::write(&default_file, "trust: [").unwrap();
+        assert_eq!(
+            agent_script_approval(None),
+            Deny,
+            "a default file that does not read denies"
+        );
+        std::fs::write(&default_file, ALLOW).unwrap();
+        assert_eq!(agent_script_approval(None), Allow, "both allow");
+        std::fs::write(&here, "trust:\n  agent_script_approval: deny\n").unwrap();
+        assert_eq!(
+            agent_script_approval(None),
+            Deny,
+            "the redirected dir only narrows"
+        );
+
+        // The default config dir itself: its own file decides.
+        drop(_default);
+        let _default = DefaultDir::at(here.parent().unwrap());
+        assert!(!crate::config::config_dir_redirected());
+        std::fs::write(&here, ALLOW).unwrap();
+        assert_eq!(agent_script_approval(None), Allow);
     }
 }

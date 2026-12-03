@@ -19,6 +19,7 @@ use serde::Serialize;
 use crate::content::TreeFile;
 use crate::fsutil::atomic_write;
 use crate::launch::floor::{self, FloorKey, SaveAuthority, SaveChannel};
+use crate::profile_store::PlaybookOrigin;
 use crate::registry::{Registry, is_frozen_dir, is_safe_segment, list_versions, parse_version};
 use crate::schema::{Playbook, SchemaError};
 use crate::validate::{Issue, Severity, ValidationContext, validate};
@@ -34,15 +35,74 @@ pub use crate::candidate::policy::{PromotePolicy, promote_policy};
 pub use diff::{EdgeCorrespondence, EdgeOrderChange, VersionDiff, diff_definitions, line_diff};
 pub use error::VersioningError;
 pub use imported::{
-    BundleOrigin, ImportProvenance, MAX_FILE_NAME, ScriptEntry, sanitize_file_name,
+    BundleOrigin, ImportProvenance, MAX_FILE_NAME, ScriptEntry, UpdateOrigin, UpdateVia,
+    sanitize_file_name,
 };
 pub use sidecar::read_current_pointer;
 pub(crate) use sidecar::written_digest;
+pub(crate) use sidecar::{CREATED_BY_IMPORT, ImportRecord, import_record_in};
 pub use sidecar::{
     TrialRecord, VersionProvenance, read_provenance_in, supersede_candidate_locked, update_trial_in,
 };
 
 const MAX_RENAME_ATTEMPTS: u32 = 100;
+
+/// A playbook store: the parent of its `playbooks/` directory and the
+/// origin its definitions are validated and floored as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaybookStore {
+    pub parent: PathBuf,
+    pub origin: PlaybookOrigin,
+}
+
+impl PlaybookStore {
+    /// The store of the project at `root`: `<root>/.apb`.
+    pub fn project(root: &Path) -> Self {
+        PlaybookStore {
+            parent: root.join(".apb"),
+            origin: PlaybookOrigin::Project,
+        }
+    }
+
+    /// The global store at `parent` (the caller passes
+    /// [`crate::store::global_playbooks_parent`]).
+    pub fn global(parent: PathBuf) -> Self {
+        PlaybookStore {
+            parent,
+            origin: PlaybookOrigin::Global,
+        }
+    }
+
+    /// The directory holding the store's playbooks: `<parent>/playbooks`.
+    pub fn playbooks_dir(&self) -> PathBuf {
+        self.parent.join("playbooks")
+    }
+}
+
+/// What a save does with the scripts of the version it writes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveScripts {
+    /// Carry the base version's scripts (every ordinary save).
+    Carry,
+    /// Write the version without scripts, and without an import record.
+    None,
+}
+
+/// One save of a playbook definition through [`save_definition_in`].
+#[derive(Debug, Clone, Copy)]
+pub struct SaveRequest<'a> {
+    pub yaml: &'a str,
+    /// The version the write is pinned to (an update passes the `current`
+    /// it read): the playbook and this version must exist, the new version
+    /// is numbered from it and carries its scripts and layout, `current`
+    /// moves only while it still names it, and "unchanged" compares with
+    /// it. `None` writes on whatever `current` names.
+    pub base_version: Option<&'a str>,
+    pub version_override: Option<&'a str>,
+    pub make_current: bool,
+    pub channel: SaveChannel,
+    pub scripts: SaveScripts,
+}
 
 fn advance_minor_pair(major: u32, minor: u32) -> Result<(u32, u32), ()> {
     match minor.checked_add(1) {
@@ -130,7 +190,7 @@ pub fn create_version_with_override(
     make_current: bool,
 ) -> Result<String, VersioningError> {
     create_version_impl(
-        root,
+        &PlaybookStore::project(root),
         id,
         &NewVersion {
             yaml: new_yaml,
@@ -141,7 +201,8 @@ pub fn create_version_with_override(
             imported: None,
             channel: SaveChannel::Person,
         },
-    )
+    )?
+    .into_result()
 }
 
 /// What [`create_version_impl`] writes. `imported_scripts` is `Some` only for
@@ -153,6 +214,7 @@ pub fn create_version_with_override(
 /// `digest` set to the trust digest of the version written.
 struct NewVersion<'a> {
     yaml: &'a str,
+    /// A pinned base (see [`SaveRequest::base_version`]).
     base_version: Option<&'a str>,
     version_override: Option<&'a str>,
     make_current: bool,
@@ -162,16 +224,45 @@ struct NewVersion<'a> {
     channel: SaveChannel,
 }
 
+/// What [`create_version_impl`] wrote: the version, and the conflict of a
+/// pinned write whose base stopped being `current` while it wrote (the
+/// version is kept, not current).
+struct Created {
+    version: String,
+    conflict: Option<VersioningError>,
+}
+
+impl Created {
+    fn into_result(self) -> Result<String, VersioningError> {
+        match self.conflict {
+            Some(e) => Err(e),
+            None => Ok(self.version),
+        }
+    }
+
+    fn into_saved(self) -> Result<Saved, VersioningError> {
+        Ok(Saved {
+            version: self.into_result()?,
+            unchanged: false,
+        })
+    }
+}
+
 fn create_version_impl(
-    root: &Path,
+    store: &PlaybookStore,
     id: &str,
     req: &NewVersion<'_>,
-) -> Result<String, VersioningError> {
+) -> Result<Created, VersioningError> {
     if !is_safe_segment(id) {
         return Err(VersioningError::NotFound(id.to_string()));
     }
 
-    let playbook_dir = playbooks_dir(root).join(id);
+    let playbook_dir = store.playbooks_dir().join(id);
+    // A pinned write never creates a playbook: its playbook and its base
+    // must be there when it starts.
+    if let Some(base) = req.base_version {
+        require_pinned_base(&playbook_dir, id, base)?;
+    }
     let is_new = !playbook_dir.is_dir();
     if is_new {
         crate::bundled::refuse_reserved_id(id)?;
@@ -186,9 +277,6 @@ fn create_version_impl(
     let base = if is_new {
         None
     } else if let Some(v) = req.base_version {
-        if !is_safe_segment(v) {
-            return Err(VersioningError::NotFound(format!("{id}@{v}")));
-        }
         Some(v.to_string())
     } else {
         Some(read_current(&playbook_dir)?)
@@ -226,10 +314,10 @@ fn create_version_impl(
     playbook.version = version.clone();
     playbook.id = id.to_string();
 
-    validate_playbook(root, &playbook)?;
+    validate_in(&store.parent, store.origin, &playbook)?;
 
     let authority = SaveAuthority {
-        key: FloorKey::project_of(root, id)?,
+        key: floor_key_in(&store.parent, store.origin, id)?,
         channel: req.channel,
     };
 
@@ -245,7 +333,7 @@ fn create_version_impl(
     // are still that import's code: the new version keeps its record, so
     // the approval by digest stays required (a save is no way around it).
     let inherited = match req.imported_scripts {
-        None => inherited_import(&playbook_dir, base.as_deref()),
+        None => inherited_import(&playbook_dir, base.as_deref())?,
         Some(_) => None,
     };
     let imported = match req.imported {
@@ -256,6 +344,18 @@ fn create_version_impl(
         Some(own) => Some(own.clone()),
         None => inherited,
     };
+    let provenance = VersionProvenance {
+        created_by: if req.imported.is_some() {
+            CREATED_BY_IMPORT
+        } else {
+            "user"
+        }
+        .to_string(),
+        ..Default::default()
+    };
+    // A version that carries an import record is published only after the
+    // record is in place: no crash leaves its scripts without it.
+    let record = import_record(&provenance, imported.as_ref());
     let version_path = match commit_version_dir(
         &playbook_dir,
         &version,
@@ -263,6 +363,7 @@ fn create_version_impl(
         scripts,
         bump,
         &authority,
+        record.as_ref(),
     ) {
         Ok(path) => path,
         Err(e) => {
@@ -280,17 +381,8 @@ fn create_version_impl(
         .to_string_lossy()
         .to_string();
 
-    let provenance = VersionProvenance {
-        created_by: if req.imported.is_some() {
-            "import"
-        } else {
-            "user"
-        }
-        .to_string(),
-        ..Default::default()
-    };
-    if let Err(e) = finish_version(root, id, &version, base.as_deref(), provenance, imported) {
-        let _ = remove_dir_all(&version_path);
+    if let Err(e) = finish_version(store, id, &version, base.as_deref(), provenance, imported) {
+        discard_version(&playbook_dir, &version_path, &version, record.is_some());
         if is_new {
             discard_new_playbook_dir(&playbook_dir);
         }
@@ -301,34 +393,115 @@ fn create_version_impl(
     // an older line: promoting that candidate later would undo this one.
     // Made current, the move ends it itself and its history line says so.
     if is_new || req.make_current {
-        if let Err(e) =
-            current::move_current(&playbook_dir, &current::MoveCurrent::created(&version))
-        {
-            if is_new {
-                discard_new_playbook_dir(&playbook_dir);
+        let mut moved = current::MoveCurrent::created(&version);
+        // A pinned write moves `current` only while it still names the base.
+        moved.expected_from = req.base_version.map(Some);
+        match current::move_current(&playbook_dir, &moved) {
+            Ok(_) => {}
+            Err(current::MoveError::Stale { actual }) if req.base_version.is_some() => {
+                supersede_candidate(&playbook_dir, None, &format!("a person created {version}"))?;
+                let base = req.base_version.unwrap_or_default();
+                let conflict = VersioningError::CurrentMoved {
+                    detail: format!(
+                        "{} while {version} was written: {version} was kept and is not current",
+                        moved_from(id, base, actual.as_deref())
+                    ),
+                    kept: version.clone(),
+                };
+                return Ok(Created {
+                    version,
+                    conflict: Some(conflict),
+                });
             }
-            return Err(e.into_versioning(id));
+            Err(e) => {
+                if is_new {
+                    discard_new_playbook_dir(&playbook_dir);
+                }
+                return Err(e.into_versioning(id));
+            }
         }
     } else {
         supersede_candidate(&playbook_dir, None, &format!("a person created {version}"))?;
     }
 
-    Ok(version)
+    Ok(Created {
+        version,
+        conflict: None,
+    })
+}
+
+/// The record a version carrying `imported` is published with: its
+/// `provenance` with that import record, the digest still empty until
+/// [`finish_version`] stamps it. `None` without an import record.
+fn import_record(
+    provenance: &VersionProvenance,
+    imported: Option<&ImportProvenance>,
+) -> Option<VersionProvenance> {
+    imported.map(|i| VersionProvenance {
+        imported: Some(i.clone()),
+        ..provenance.clone()
+    })
+}
+
+/// Removes a committed version whose finishing failed, and the import
+/// record its publication wrote first (`recorded`): no record outlives its
+/// version through a failure (a crash can leave one; it only holds).
+fn discard_version(playbook_dir: &Path, version_path: &Path, version: &str, recorded: bool) {
+    let _ = remove_dir_all(version_path);
+    if recorded {
+        let _ = fs::remove_file(sidecar_path(playbook_dir, version));
+    }
+}
+
+/// Refuses a write pinned to `base` unless the playbook of `playbook_dir`
+/// and its version `base` exist: `NotFound(<id>@<base>)`.
+fn require_pinned_base(playbook_dir: &Path, id: &str, base: &str) -> Result<(), VersioningError> {
+    let there = is_safe_segment(id)
+        && is_safe_segment(base)
+        && playbook_dir.is_dir()
+        && playbook_dir.join(base).is_dir();
+    if there {
+        Ok(())
+    } else {
+        Err(VersioningError::NotFound(format!("{id}@{base}")))
+    }
+}
+
+/// The words of a pinned write whose base stopped being `current`.
+fn moved_from(id: &str, base: &str, actual: Option<&str>) -> String {
+    format!(
+        "the current version of `{id}` moved from {base} to {}",
+        actual.unwrap_or("none")
+    )
 }
 
 /// The import record of `base` (a version of the playbook in
 /// `playbook_dir`) that a version carrying its scripts keeps: the base was
 /// imported with scripts (or kept such a record itself) and its content is
 /// not approved. A base whose digest cannot be read counts as not approved.
+/// A base whose record cannot be told ([`ImportRecord::Unknown`]) and is not
+/// approved refuses the save: the new version would carry no record, so it
+/// would run without the approval the base waits for.
 pub(crate) fn inherited_import(
     playbook_dir: &Path,
     base: Option<&str>,
-) -> Option<ImportProvenance> {
-    let base = base?;
-    let imported = read_provenance_in(playbook_dir, base)?.imported?;
+) -> Result<Option<ImportProvenance>, VersioningError> {
+    let Some(base) = base else {
+        return Ok(None);
+    };
+    let record = import_record_in(playbook_dir, base);
+    if !record.holds() {
+        return Ok(None);
+    }
     let approved = written_digest(&playbook_dir.join(base))
         .is_ok_and(|d| crate::trust::TrustStore::load().is_approved(&d));
-    (!imported.scripts.is_empty() && !approved).then_some(imported)
+    match record {
+        _ if approved => Ok(None),
+        ImportRecord::Recorded(imported) => Ok(Some(*imported)),
+        _ => Err(VersioningError::Conflict(format!(
+            "the provenance of version {base} (meta/{base}.yaml) does not read, or names an import without its record, and its content is not approved: a version saved on top of it would run without the approval it waits for; approve version {base} by its digest first (`apb trust approve` at an interactive terminal names it), then save again"
+        ))),
+    }
 }
 
 /// Everything a committed `version` gets after its directory: the layout
@@ -336,34 +509,34 @@ pub(crate) fn inherited_import(
 /// On a failure the caller removes the version: one whose import record
 /// did not land would run without the approval it needs.
 fn finish_version(
-    root: &Path,
+    store: &PlaybookStore,
     id: &str,
     version: &str,
     base: Option<&str>,
     provenance: VersionProvenance,
     imported: Option<ImportProvenance>,
 ) -> Result<(), VersioningError> {
+    let playbook_dir = store.playbooks_dir().join(id);
     if let Some(base) = base {
-        copy_parent_layout(&playbooks_dir(root).join(id), base, version)?;
+        copy_parent_layout(&playbook_dir, base, version)?;
     }
-    write_with_import(root, id, version, provenance, imported)
+    write_with_import(&playbook_dir, version, provenance, imported)
 }
 
-/// Writes `provenance` for the committed `version`, with `imported` (when
-/// there is one) stamped with the trust digest of the version written: what
-/// an approval of it must name.
+/// Writes `provenance` for the committed `version` of the playbook in
+/// `playbook_dir`, with `imported` (when there is one) stamped with the
+/// trust digest of the version written: what an approval of it must name.
 fn write_with_import(
-    root: &Path,
-    id: &str,
+    playbook_dir: &Path,
     version: &str,
     mut provenance: VersionProvenance,
     imported: Option<ImportProvenance>,
 ) -> Result<(), VersioningError> {
     if let Some(imported) = imported {
-        let digest = written_digest(&playbooks_dir(root).join(id).join(version))?;
+        let digest = written_digest(&playbook_dir.join(version))?;
         provenance.imported = Some(ImportProvenance { digest, ..imported });
     }
-    write_provenance(root, id, version, &provenance)
+    write_provenance_in(playbook_dir, version, &provenance)
 }
 
 /// The one save path for a playbook definition written through apb: MCP
@@ -424,38 +597,101 @@ pub fn save_definition_by(
     make_current: bool,
     channel: SaveChannel,
 ) -> Result<Saved, VersioningError> {
-    let base = if is_safe_segment(id) {
-        read_current_pointer(&playbooks_dir(root).join(id))
-    } else {
-        None
-    };
-    if version_override.is_none()
-        && let Some(current) = base.as_deref()
-        && same_definition(&playbooks_dir(root).join(id), current, id, yaml)
-    {
-        return Ok(Saved {
-            version: current.to_string(),
-            unchanged: true,
-        });
-    }
-    let version = create_version_impl(
-        root,
+    save_definition_in(
+        &PlaybookStore::project(root),
         id,
-        &NewVersion {
+        &SaveRequest {
             yaml,
             base_version: None,
             version_override,
             make_current,
-            imported_scripts: None,
-            imported: None,
             channel,
+            scripts: SaveScripts::Carry,
+        },
+    )
+}
+
+/// [`save_definition_by`] over any store (a project's or the global one):
+/// the store's validation origin and launch floor, the move of its
+/// `current` with its history line, and the approval of the written digest
+/// when its scripts are vouched. A pinned `base_version` writes on that
+/// version (see [`SaveRequest::base_version`]); `SaveScripts::None` writes
+/// the version without scripts, and an otherwise equal definition is
+/// "unchanged" only when the compared version holds no script either.
+pub fn save_definition_in(
+    store: &PlaybookStore,
+    id: &str,
+    req: &SaveRequest<'_>,
+) -> Result<Saved, VersioningError> {
+    let playbook_dir = store.playbooks_dir().join(id);
+    let no_scripts = req.scripts == SaveScripts::None;
+    if req.version_override.is_none()
+        && let Some(version) = unchanged_against(&playbook_dir, id, req.base_version, |v| {
+            same_definition(&playbook_dir, v, id, req.yaml)
+                && (!no_scripts || same_scripts(&playbook_dir.join(v), &[]))
+        })?
+    {
+        return Ok(Saved {
+            version,
+            unchanged: true,
+        });
+    }
+    let base = match req.base_version {
+        Some(base) => Some(base.to_string()),
+        None if is_safe_segment(id) => read_current_pointer(&playbook_dir),
+        None => None,
+    };
+    let created = create_version_impl(
+        store,
+        id,
+        &NewVersion {
+            yaml: req.yaml,
+            base_version: req.base_version,
+            version_override: req.version_override,
+            make_current: req.make_current,
+            imported_scripts: match req.scripts {
+                SaveScripts::Carry => None,
+                SaveScripts::None => Some(&[]),
+            },
+            imported: None,
+            channel: req.channel,
         },
     )?;
-    approve_written(root, id, &version, base.as_deref(), "saved");
-    Ok(Saved {
-        version,
-        unchanged: false,
-    })
+    // A pinned write that lost `current` keeps its version and records no
+    // approval: nobody asked for that version as it stands.
+    if created.conflict.is_none() {
+        approve_written(store, id, &created.version, base.as_deref(), "saved");
+    }
+    created.into_saved()
+}
+
+/// The version a write that `same` finds equal answers `unchanged` with:
+/// the pinned `base` while it is still `current` (equal while `current`
+/// names another version is a conflict, nothing written), else `current`.
+/// A pinned write of a missing playbook or base is not found.
+fn unchanged_against(
+    playbook_dir: &Path,
+    id: &str,
+    base: Option<&str>,
+    same: impl Fn(&str) -> bool,
+) -> Result<Option<String>, VersioningError> {
+    let Some(base) = base else {
+        if !is_safe_segment(id) {
+            return Ok(None);
+        }
+        return Ok(read_current_pointer(playbook_dir).filter(|current| same(current)));
+    };
+    require_pinned_base(playbook_dir, id, base)?;
+    if !same(base) {
+        return Ok(None);
+    }
+    match read_current_pointer(playbook_dir) {
+        Some(current) if current == base => Ok(Some(current)),
+        actual => Err(VersioningError::Conflict(format!(
+            "{} while this update was prepared: nothing was written",
+            moved_from(id, base, actual.as_deref())
+        ))),
+    }
 }
 
 /// What [`save_definition`] did.
@@ -505,7 +741,7 @@ pub fn create_with_scripts(
     scripts: &[TreeFile],
 ) -> Result<String, VersioningError> {
     create_version_impl(
-        root,
+        &PlaybookStore::project(root),
         id,
         &NewVersion {
             yaml,
@@ -516,7 +752,8 @@ pub fn create_with_scripts(
             imported: None,
             channel: SaveChannel::Person,
         },
-    )
+    )?
+    .into_result()
 }
 
 /// The import path behind `apb import` (see [`crate::bundle`]). Creates the
@@ -552,18 +789,51 @@ pub fn save_imported(
     scripts: ImportedScripts<'_>,
     provenance: &ImportProvenance,
 ) -> Result<Saved, VersioningError> {
-    if let Some(current) = unchanged_import(root, id, yaml, version_override, scripts) {
+    save_imported_in(
+        &PlaybookStore::project(root),
+        id,
+        yaml,
+        None,
+        version_override,
+        make_current,
+        scripts,
+        provenance,
+        SaveChannel::Person,
+    )
+}
+
+/// [`save_imported`] over any store, through `channel`, and optionally
+/// pinned to `base_version` (see [`SaveRequest::base_version`]): the import
+/// path an update with changed scripts writes through
+/// ([`crate::bundle::update_with_scripts`]). Never approved by the write.
+#[allow(clippy::too_many_arguments)]
+pub fn save_imported_in(
+    store: &PlaybookStore,
+    id: &str,
+    yaml: &str,
+    base_version: Option<&str>,
+    version_override: Option<&str>,
+    make_current: bool,
+    scripts: ImportedScripts<'_>,
+    provenance: &ImportProvenance,
+    channel: SaveChannel,
+) -> Result<Saved, VersioningError> {
+    if let Some(current) =
+        unchanged_import(store, id, yaml, base_version, version_override, scripts)?
+    {
         return Ok(Saved {
             version: current,
             unchanged: true,
         });
     }
-    let version = create_version_impl(
-        root,
+    // No approve_written here, by design: an import cannot vouch for a
+    // definition it did not produce.
+    create_version_impl(
+        store,
         id,
         &NewVersion {
             yaml,
-            base_version: None,
+            base_version,
             version_override,
             make_current,
             imported_scripts: match scripts {
@@ -571,43 +841,36 @@ pub fn save_imported(
                 ImportedScripts::CarryCurrent => None,
             },
             imported: Some(provenance),
-            channel: SaveChannel::Person,
+            channel,
         },
-    )?;
-    // No approve_written here, by design: an import cannot vouch for a
-    // definition it did not produce.
-    Ok(Saved {
-        version,
-        unchanged: false,
-    })
+    )?
+    .into_saved()
 }
 
-/// The current version of playbook `id` when importing `yaml` with
-/// `scripts` as `version_override` would write nothing: no other version is
-/// named, the same definition (compared as [`save_definition`] does) and,
-/// for a format-2 bundle, the same scripts. Shared by the import and its
-/// preview, so both say the same.
+/// The version of playbook `id` in `store` an import of `yaml` with
+/// `scripts` as `version_override` answers `unchanged` with, writing
+/// nothing: no other version is named, the same definition (compared as
+/// [`save_definition`] does) and, for a format-2 bundle, the same scripts,
+/// compared with the pinned `base` or else `current` (see
+/// [`unchanged_against`]). Shared by the import and its preview, so both
+/// say the same.
 pub(crate) fn unchanged_import(
-    root: &Path,
+    store: &PlaybookStore,
     id: &str,
     yaml: &str,
+    base: Option<&str>,
     version_override: Option<&str>,
     scripts: ImportedScripts<'_>,
-) -> Option<String> {
-    if !is_safe_segment(id) {
-        return None;
-    }
-    let playbook_dir = playbooks_dir(root).join(id);
-    let current = read_current_pointer(&playbook_dir)?;
-    if version_override.is_some_and(|v| v != current) {
-        return None;
-    }
-    let same = same_definition(&playbook_dir, &current, id, yaml)
-        && match scripts {
-            ImportedScripts::CarryCurrent => true,
-            ImportedScripts::Bundle(files) => same_scripts(&playbook_dir.join(&current), files),
-        };
-    same.then_some(current)
+) -> Result<Option<String>, VersioningError> {
+    let playbook_dir = store.playbooks_dir().join(id);
+    unchanged_against(&playbook_dir, id, base, |version| {
+        version_override.is_none_or(|v| v == version)
+            && same_definition(&playbook_dir, version, id, yaml)
+            && match scripts {
+                ImportedScripts::CarryCurrent => true,
+                ImportedScripts::Bundle(files) => same_scripts(&playbook_dir.join(version), files),
+            }
+    })
 }
 
 /// Whether the `scripts/` of `version_dir` holds exactly `files` (paths,
@@ -668,8 +931,11 @@ pub(crate) fn canonical_definition(
 /// approved; the write never produced them, so it cannot vouch for them.
 /// A failure to record trust does not undo the write (the definition is on
 /// disk either way); it is reported and the playbook stays untrusted.
-fn approve_written(root: &Path, id: &str, version: &str, base: Option<&str>, what: &str) {
-    let playbook_dir = playbooks_dir(root).join(id);
+/// Scripts an import or an update wrote are never approved here: the save
+/// names no digest, which [`approval::scripts_verdict`] asks of their
+/// approval.
+fn approve_written(store: &PlaybookStore, id: &str, version: &str, base: Option<&str>, what: &str) {
+    let playbook_dir = store.playbooks_dir().join(id);
     let digest_of = |v: &str, yaml_of: &str| -> io::Result<(String, String)> {
         let yaml = fs::read_to_string(playbook_dir.join(yaml_of).join("playbook.yaml"))?;
         let d = crate::scope::definition_digest(&yaml, &playbook_dir.join(v))
@@ -678,6 +944,16 @@ fn approve_written(root: &Path, id: &str, version: &str, base: Option<&str>, wha
     };
     let approved = digest_of(version, version).and_then(|(yaml, digest)| {
         let trust = crate::trust::TrustStore::load();
+        if approval::scripts_verdict(
+            &playbook_dir,
+            version,
+            &digest,
+            &trust,
+            approval::ScriptsAsk::Save,
+        ) != approval::ScriptsVerdict::Clear
+        {
+            return Ok(());
+        }
         let scripts_vouched = digest == crate::scope::digest_str(&yaml)
             || base.is_some_and(|b| {
                 // The base's YAML digested over the NEW version's scripts equals
@@ -804,6 +1080,11 @@ pub(crate) fn create_patch_version_with(
         key: FloorKey::project_of(root, id)?,
         channel: SaveChannel::Agent,
     };
+    let imported = match provenance.imported.clone() {
+        Some(own) => Some(own),
+        None => inherited_import(&playbook_dir, Some(base_version))?,
+    };
+    let record = import_record(&provenance, imported.as_ref());
     let version_path = commit_version_dir(
         &playbook_dir,
         &version,
@@ -811,6 +1092,7 @@ pub(crate) fn create_patch_version_with(
         VersionScripts::CarryFrom(Some(base_version)),
         VersionBump::Patch,
         &authority,
+        record.as_ref(),
     )?;
     let version = version_path
         .file_name()
@@ -818,12 +1100,16 @@ pub(crate) fn create_patch_version_with(
         .to_string_lossy()
         .to_string();
 
-    let imported = provenance
-        .imported
-        .clone()
-        .or_else(|| inherited_import(&playbook_dir, Some(base_version)));
-    if let Err(e) = finish_version(root, id, &version, Some(base_version), provenance, imported) {
-        let _ = remove_dir_all(&version_path);
+    let store = PlaybookStore::project(root);
+    if let Err(e) = finish_version(
+        &store,
+        id,
+        &version,
+        Some(base_version),
+        provenance,
+        imported,
+    ) {
+        discard_version(&playbook_dir, &version_path, &version, record.is_some());
         return Err(e);
     }
 
@@ -864,7 +1150,12 @@ pub fn read_provenance(
     id: &str,
     version: &str,
 ) -> Result<Option<VersionProvenance>, VersioningError> {
-    let path = provenance_path(root, id, version)?;
+    read_provenance_file(&provenance_path(root, id, version)?)
+}
+
+/// The sidecar at `path`: none when there is no file, an error when it
+/// does not read.
+fn read_provenance_file(path: &Path) -> Result<Option<VersionProvenance>, VersioningError> {
     if !path.is_file() {
         return Ok(None);
     }
@@ -902,10 +1193,19 @@ pub fn list_versions_with_provenance(
     root: &Path,
     id: &str,
 ) -> Result<Vec<VersionInfo>, VersioningError> {
+    list_versions_with_provenance_in(&PlaybookStore::project(root), id)
+}
+
+/// [`list_versions_with_provenance`] of a playbook of any store (a
+/// project's or the global one).
+pub fn list_versions_with_provenance_in(
+    store: &PlaybookStore,
+    id: &str,
+) -> Result<Vec<VersionInfo>, VersioningError> {
     if !is_safe_segment(id) {
         return Err(VersioningError::NotFound(id.to_string()));
     }
-    let playbook_dir = playbooks_dir(root).join(id);
+    let playbook_dir = store.playbooks_dir().join(id);
     if !playbook_dir.is_dir() {
         return Err(VersioningError::NotFound(id.to_string()));
     }
@@ -914,13 +1214,25 @@ pub fn list_versions_with_provenance(
         .map(|s| s.trim().to_string());
     let candidate = crate::candidate_pointer::read_candidate(&playbook_dir);
     let trust = crate::trust::TrustStore::load();
+    let registry = crate::registry::Registry::open_dir(&store.parent);
     let mut out = Vec::new();
     for version in list_versions(&playbook_dir)? {
         let is_current = current.as_deref() == Some(version.as_str());
         let is_candidate = candidate.as_deref() == Some(version.as_str());
-        let provenance = read_provenance(root, id, &version)?;
-        let awaiting_approval = imported_with_scripts(provenance.as_ref())
-            && awaits_approval(root, id, &version, &trust);
+        let provenance = read_provenance_file(&sidecar_path(&playbook_dir, &version))?;
+        let digest = registry
+            .as_ref()
+            .map_err(|e| e.to_string())
+            .and_then(|reg| reg.load(id, Some(&version)).map_err(|e| e.to_string()))
+            .and_then(|loaded| loaded.trust_digest().map_err(|e| e.to_string()));
+        // The rule of the run gate; a version whose digest cannot be read
+        // and that holds scripts an import or an update wrote waits too.
+        let awaiting_approval = match digest {
+            Ok(digest) => {
+                approval::pending_import(&playbook_dir, &version, &digest, &trust).is_some()
+            }
+            Err(_) => import_record_in(&playbook_dir, &version).holds(),
+        };
         out.push(VersionInfo {
             version,
             is_current,
@@ -930,21 +1242,6 @@ pub fn list_versions_with_provenance(
         });
     }
     Ok(out)
-}
-
-fn imported_with_scripts(p: Option<&VersionProvenance>) -> bool {
-    p.and_then(|p| p.imported.as_ref())
-        .is_some_and(|i| !i.scripts.is_empty())
-}
-
-/// Whether a version imported with scripts waits for an approval of its
-/// content now (the rule of [`approval::import_pending`]); a version whose
-/// digest cannot be read waits too.
-fn awaits_approval(root: &Path, id: &str, version: &str, trust: &crate::trust::TrustStore) -> bool {
-    !crate::registry::Registry::open(root)
-        .and_then(|reg| reg.load(id, Some(version)))
-        .and_then(|loaded| loaded.trust_digest())
-        .is_ok_and(|digest| trust.is_approved(&digest))
 }
 
 /// Soft deletion of playbook: moves `.apb/playbooks/<id>` to
@@ -1217,7 +1514,13 @@ pub fn restore_from_trash_by(
         Err(e) => return Err(e.into()),
     }
     if let Some(current) = &entry.current {
-        approve_written(root, &entry.id, current, None, "restored");
+        approve_written(
+            &PlaybookStore::project(root),
+            &entry.id,
+            current,
+            None,
+            "restored",
+        );
     }
     Ok(RestoredPlaybook {
         id: entry.id.clone(),
@@ -1505,6 +1808,7 @@ pub(crate) fn write_version_in(
         VersionScripts::Imported(req.scripts),
         VersionBump::Minor,
         &authority,
+        None,
     )
     .and_then(|path| {
         let version = path
@@ -1550,10 +1854,32 @@ fn write_provenance_in(
 ) -> Result<(), VersioningError> {
     let yaml =
         yaml_serde::to_string(provenance).map_err(|e| VersioningError::Schema(e.to_string()))?;
-    atomic_write(
-        &playbook_dir.join("meta").join(format!("{version}.yaml")),
-        yaml.as_bytes(),
-    )?;
+    atomic_write(&sidecar_path(playbook_dir, version), yaml.as_bytes())?;
+    Ok(())
+}
+
+/// The provenance sidecar of `version`: `<playbook_dir>/meta/<version>.yaml`.
+fn sidecar_path(playbook_dir: &Path, version: &str) -> PathBuf {
+    playbook_dir.join("meta").join(format!("{version}.yaml"))
+}
+
+/// Writes `record`, the import record of `version` about to be published,
+/// as its sidecar and makes it durable (the `meta/` directory synced, and
+/// the playbook directory too when this write created `meta/`), so the
+/// version is never visible without it.
+fn write_record_durably(
+    playbook_dir: &Path,
+    version: &str,
+    record: &VersionProvenance,
+) -> io::Result<()> {
+    let meta = playbook_dir.join("meta");
+    let meta_existed = meta.is_dir();
+    let yaml = yaml_serde::to_string(record).map_err(io::Error::other)?;
+    atomic_write(&sidecar_path(playbook_dir, version), yaml.as_bytes())?;
+    crate::fsutil::sync_dir(&meta)?;
+    if !meta_existed {
+        crate::fsutil::sync_dir(playbook_dir)?;
+    }
     Ok(())
 }
 
@@ -1671,14 +1997,16 @@ fn temp_dir_name(version: &str) -> String {
 /// Whether `name` is one of the names the creation of a draft itself writes
 /// into its claimed playbook directory: its staging directory
 /// (`.tmp-<DRAFT_VERSION>-<nanos>`, the name [`temp_dir_name`] builds), the
-/// pointer lock (`.candidate.lock`, taken by the draft's move of `current`)
-/// and the pointer's intent and history files. Exactly these four: any
-/// other name, dot or not (`.env`, `.git`), is someone's data, never debris.
+/// pointer lock (`.candidate.lock`, taken by the draft's move of `current`),
+/// the publication lock (`.publish.lock`, taken by its commit) and the
+/// pointer's intent and history files. Exactly these five: any other name,
+/// dot or not (`.env`, `.git`), is someone's data, never debris.
 pub(crate) fn is_draft_debris(name: &OsStr) -> bool {
     let Some(s) = name.to_str() else {
         return false;
     };
     if s == crate::candidate_pointer::CANDIDATE_LOCK_FILE
+        || s == PUBLISH_LOCK_FILE
         || s == current::INTENT_FILE
         || s == current::HISTORY_FILE
     {
@@ -1723,7 +2051,11 @@ enum VersionScripts<'a> {
 
 /// Builds the version in a staging directory (YAML and scripts together) and
 /// commits it by one atomic rename, so a version is complete from its first
-/// visible moment.
+/// visible moment. A `record` (a version carrying an import record) is
+/// written and made durable as the version's sidecar inside the
+/// publication, under the floor lock, before the rename: a taken number is
+/// refused first (the record would land on another version's sidecar), and
+/// a failed rename removes the record again.
 fn commit_version_dir(
     playbook_dir: &Path,
     initial_version: &str,
@@ -1731,6 +2063,7 @@ fn commit_version_dir(
     scripts: VersionScripts<'_>,
     bump: VersionBump,
     authority: &SaveAuthority,
+    record: Option<&VersionProvenance>,
 ) -> Result<PathBuf, VersioningError> {
     let mut version = initial_version.to_string();
 
@@ -1751,7 +2084,7 @@ fn commit_version_dir(
         // raised first, under the floor lock, so a stricter version is never
         // runnable before its floor is durable.
         let published = floor::publish(authority, playbook_dir, playbook.agent_launch, || {
-            fs::rename(&tmp, &target)
+            publish_version(playbook_dir, &tmp, &target, &version, record)
         });
         let renamed = match published {
             Ok(r) => r,
@@ -1794,6 +2127,40 @@ fn commit_version_dir(
     Err(VersioningError::Conflict(format!(
         "failed to allocate version after {MAX_RENAME_ATTEMPTS} attempts"
     )))
+}
+
+/// The lock every version publication holds in its playbook directory,
+/// from the check that its number is free to its rename.
+pub(crate) const PUBLISH_LOCK_FILE: &str = ".publish.lock";
+
+/// Publishes the staged version `tmp` as `target` (`version`): with a
+/// `record`, the import record lands first (see [`commit_version_dir`]).
+/// The publications of one playbook take turns under
+/// [`PUBLISH_LOCK_FILE`], also where no config dir gives the floor lock:
+/// a record is written only for a number no published version holds, and
+/// the record a failed rename removes is this publication's own. A record
+/// a crash left before its rename names no version; the next publication
+/// of that number writes over it.
+fn publish_version(
+    playbook_dir: &Path,
+    tmp: &Path,
+    target: &Path,
+    version: &str,
+    record: Option<&VersionProvenance>,
+) -> io::Result<()> {
+    let _turn = crate::fsutil::lock_dir(playbook_dir, PUBLISH_LOCK_FILE)?;
+    let Some(record) = record else {
+        return fs::rename(tmp, target);
+    };
+    if target.exists() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    write_record_durably(playbook_dir, version, record)?;
+    let renamed = fs::rename(tmp, target);
+    if renamed.is_err() {
+        let _ = fs::remove_file(sidecar_path(playbook_dir, version));
+    }
+    renamed
 }
 
 /// Removes the directory a failed first commit created, but only while it is
@@ -1923,6 +2290,7 @@ mod tests {
                 key: FloorKey::global("implement-task"),
                 channel: SaveChannel::Person,
             },
+            None,
         )
         .unwrap();
         assert_eq!(path.file_name().unwrap().to_string_lossy(), "1.2.0");
@@ -1993,6 +2361,103 @@ mod tests {
         create_version(root, "implement-task", VALID, None, true).unwrap();
     }
 
+    /// The import record of `implement-task`'s next version: one script.
+    fn import_record() -> VersionProvenance {
+        let file = TreeFile {
+            rel: "check.sh".to_string(),
+            bytes: b"exit 0\n".to_vec(),
+            executable: false,
+        };
+        VersionProvenance {
+            created_by: "import".to_string(),
+            imported: Some(ImportProvenance {
+                bundle_digest: format!("sha256:{}", "1".repeat(64)),
+                file_name: None,
+                source_id: "implement-task".to_string(),
+                source_version: String::new(),
+                source: None,
+                imported_at_ms: 1,
+                scripts: vec![ScriptEntry::of(&file)],
+                digest: String::new(),
+                update: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// What a crash between an import record and its rename leaves: the
+    /// record of 1.1.0 and no version 1.1.0. Nothing reads it as a version,
+    /// and the next version written under that number replaces it with its
+    /// own sidecar.
+    #[test]
+    fn a_record_a_crash_left_before_its_version_names_no_version() {
+        let _cfg = crate::test_config();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::registry::init_project(root).unwrap();
+        create_version(root, "implement-task", VALID, None, true).unwrap();
+        let pb = playbooks_dir(root).join("implement-task");
+        write_record_durably(&pb, "1.1.0", &import_record()).unwrap();
+
+        assert_eq!(crate::registry::list_versions(&pb).unwrap(), ["1.0.0"]);
+        let listed = list_versions_with_provenance(root, "implement-task").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].awaiting_approval);
+
+        let saved = save_definition(
+            root,
+            "implement-task",
+            &VALID.replace("name: Implement Task", "name: Saved"),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(saved.version, "1.1.0");
+        let sidecar = read_provenance_in(&pb, "1.1.0").unwrap();
+        assert_eq!(sidecar.created_by, "user");
+        assert!(sidecar.imported.is_none());
+    }
+
+    /// A publication with an import record never writes over the sidecar of
+    /// a version already published under its number, and a rename that
+    /// fails takes its own record back.
+    #[test]
+    fn a_publication_writes_and_removes_only_its_own_record() {
+        let _cfg = crate::test_config();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::registry::init_project(root).unwrap();
+        create_version(root, "implement-task", VALID, None, true).unwrap();
+        let pb = playbooks_dir(root).join("implement-task");
+        let before = fs::read(sidecar_path(&pb, "1.0.0")).unwrap();
+
+        let staged = pb.join(temp_dir_name("1.0.0"));
+        fs::create_dir_all(&staged).unwrap();
+        let taken = publish_version(
+            &pb,
+            &staged,
+            &pb.join("1.0.0"),
+            "1.0.0",
+            Some(&import_record()),
+        )
+        .unwrap_err();
+        assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(sidecar_path(&pb, "1.0.0")).unwrap(), before);
+
+        let missing = pb.join(temp_dir_name("1.1.0"));
+        let failed = publish_version(
+            &pb,
+            &missing,
+            &pb.join("1.1.0"),
+            "1.1.0",
+            Some(&import_record()),
+        );
+        assert!(failed.is_err());
+        assert!(!sidecar_path(&pb, "1.1.0").exists());
+        assert!(!pb.join("1.1.0").exists());
+        assert!(!pb.join(PUBLISH_LOCK_FILE).exists());
+    }
+
     /// The doctor's draft-debris test and the staging name never drift: the
     /// name `temp_dir_name(DRAFT_VERSION)` writes is debris, and no other
     /// name is, dot or not (`.env`, `.git`), a version or `current`.
@@ -2004,6 +2469,7 @@ mod tests {
         assert!(is_draft_debris(OsStr::new(
             crate::candidate_pointer::CANDIDATE_LOCK_FILE
         )));
+        assert!(is_draft_debris(OsStr::new(PUBLISH_LOCK_FILE)));
         assert!(is_draft_debris(OsStr::new(current::INTENT_FILE)));
         assert!(is_draft_debris(OsStr::new(current::HISTORY_FILE)));
         assert!(!is_draft_debris(OsStr::new(".tmp-2.0.0-1")));

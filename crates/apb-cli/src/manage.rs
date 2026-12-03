@@ -433,8 +433,24 @@ pub(crate) fn export_cmd(
     name: &str,
     version: Option<&str>,
     out: Option<&Path>,
+    scope: &str,
 ) -> ExitCode {
-    let bundle = match apb_core::bundle::export_bundle(root, name, version) {
+    let exported = match crate::util::parse_scope(scope) {
+        Ok(apb_core::scope::Scope::Project) => apb_core::bundle::export_bundle(root, name, version),
+        Ok(apb_core::scope::Scope::Global) => match apb_core::store::global_playbooks_parent() {
+            Some(parent) => apb_core::bundle::export_bundle_in(
+                &apb_core::versioning::PlaybookStore::global(parent),
+                name,
+                version,
+            ),
+            None => {
+                eprintln!("export failed: no global config dir");
+                return ExitCode::from(2);
+            }
+        },
+        Err(code) => return code,
+    };
+    let bundle = match exported {
         Ok(b) => b,
         Err(e) => {
             eprintln!("export failed: {e}");
@@ -557,7 +573,12 @@ pub(crate) fn import_cmd(root: &Path, file: &Path, flags: &ImportFlags<'_>) -> E
                 "imported {id} as version {version} ({} script file(s))",
                 bundle.scripts.len()
             );
-            crate::import_preview::print_approval_hint(root, &bundle.id, &saved.version);
+            crate::import_preview::print_approval_hint(
+                &apb_core::versioning::playbooks_dir(root).join(&bundle.id),
+                apb_core::scope::Scope::Project,
+                &bundle.id,
+                &saved.version,
+            );
             ExitCode::SUCCESS
         }
         Err(e) => {

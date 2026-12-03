@@ -244,6 +244,9 @@ pub(crate) fn versioning_error(e: VersioningError) -> Response {
         )
             .into_response(),
         VersioningError::Conflict(msg) => (StatusCode::CONFLICT, msg).into_response(),
+        VersioningError::CurrentMoved { detail, .. } => {
+            (StatusCode::CONFLICT, detail).into_response()
+        }
         VersioningError::Frozen(what) => (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "error": "frozen", "playbook": what })),

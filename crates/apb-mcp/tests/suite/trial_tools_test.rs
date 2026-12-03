@@ -266,7 +266,15 @@ fn approve_activates_and_unlocks_run() {
         "draft_requires_trial"
     );
 
-    let res = playbook_approve(proj.path(), "p", None, "project", None).unwrap();
+    let res = playbook_approve(
+        proj.path(),
+        "p",
+        None,
+        "project",
+        None,
+        &apb_core::step_env::StepCaller::default(),
+    )
+    .unwrap();
     assert_eq!(res["lifecycle"], "active");
     assert_eq!(res["trusted"], true);
 
@@ -362,7 +370,15 @@ fn global_draft_can_be_trialed_and_approved() {
     assert_eq!(res["status"], "succeeded", "global trial result: {res}");
 
     // approve of a global draft.
-    let ap = playbook_approve(proj.path(), "g", None, "global", None).unwrap();
+    let ap = playbook_approve(
+        proj.path(),
+        "g",
+        None,
+        "global",
+        None,
+        &apb_core::step_env::StepCaller::default(),
+    )
+    .unwrap();
     assert_eq!(ap["lifecycle"], "active");
     assert_eq!(ap["trusted"], true);
     assert_eq!(ap["scope"], "global");

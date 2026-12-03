@@ -59,7 +59,12 @@ engine, mcp, and core <- mcp-client <- engine. Do not introduce import cycles
   `health:` section (`health.playbooks`, the playbooks this machine
   watches, a project narrowing it, `Policies::health_watches`), its
   `notify.remind` (the reminder cadence for an open wait, the machine's
-  list, a project only turning it off), and the
+  list, a project only turning it off), its `trust:` section
+  (`policy_file/trust.rs` the section, `Policies::agent_script_approval`
+  and `agent_script_approval`, whether an agent may approve the scripts an
+  import or an update wrote, default `deny`, a project only narrowing it,
+  a file that does not read denying, a redirected config dir held to the
+  default one's file too), and the
   doctor line; nothing in apb writes it), the concurrency key's schema
   (`concurrency.rs`: the `concurrency:` block, `OnBusy`, the key and
   display limits, `SUPERSEDED`), the routine health rules (`health.rs`:
@@ -139,15 +144,27 @@ engine, mcp, and core <- mcp-client <- engine. Do not introduce import cycles
   `profile_store.rs` scope resolution and bundle trust, `skills.rs`), a
   profile's `process_env` (`process_env.rs`: the policy, the `allow` syntax and
   the name-only plan; `process_env/sets.rs`: the base set, each agent's own
-  set living in its module), registry and versioning (`versioning/`: `diff` the definition
+  set living in its module), registry and versioning (`versioning/`:
+  `PlaybookStore` (the parent and origin of a store) with
+  `save_definition_in` and `save_imported_in` over it, `SaveScripts`, a
+  save pinned to the base version an update read, and
+  `commit_version_dir`, which writes a version's import record before its
+  rename, under the floor lock and the playbook's `.publish.lock`, and
+  `CurrentMoved`, a pinned write that kept its version and lost `current`;
+  `diff` the definition
   diff, `imported` the import provenance, `approval` the approval of a
-  version by its exact digest, `error` and `sidecar` the error and the
+  version by its exact digest, with `scripts_verdict` the one decision over
+  scripts an import or an update wrote (the gate, every approval surface, a
+  save's own approval and the version listing ask it), `error` and `sidecar` the error and the
   provenance types, `current` the one locked operation that moves
   `current` with its intent file, recovery and value-audited history:
   `current/model` the history line, `history` the audit and the newest
   move, `settled` the pointers as recovery leaves them, `intent` the
   intent file, `fault` the test-only crash points), bundle export, import and the import preview
-  (`bundle/`), the content apb ships from the repository folder `bundled/`
+  (`bundle/`, with `update_with_scripts` (an update's scripts written by
+  the import path from a bundle apb assembles, `imported.update` naming
+  its channel, `UpdateVia`),
+  `export_bundle_in`, `read_scripts_dir`), the content apb ships from the repository folder `bundled/`
   (`bundled/`: the embedded playbooks and skills and the reserved `apb-` id
   prefix every create path refuses (`reserved_id`); every write of shipped
   content holds one lock under the config dir (`hold`, `try_hold` for the
@@ -915,7 +932,10 @@ one supervisor policy reader (`candidate/policy.rs`), the pure statistics
   `setup` and `profile_tools` return it without depending on the tool
   layer), and the tool layer
   in `tools/`
-  (one module per domain: `playbook`, `run`, `supervisor`, `trial`, `capture`,
+  (one module per domain: `playbook` (with `update`, the one update entry
+  MCP and `apb update` share, and `scope_arg`/`unknown_scope` in
+  `tools/mod.rs`, the scope of a playbook tool), `run`, `supervisor`,
+  `trial`, `capture`,
   `actions` the next actions and start actions as tool calls with
   `available_to_caller`, `caller_refusal` and `mcp_channel` (the channel of
   a decision through MCP, a run step's inside one),
@@ -991,7 +1011,11 @@ one supervisor policy reader (`candidate/policy.rs`), the pure statistics
   (`--standing-block`, `--feedback-loop`, `--subscriptions`, `--json`)
   answer without a terminal, except `--feedback-loop yes`, which only a
   person gives at a terminal (refused with 3 otherwise and inside a run
-  step). `setup.rs` is `apb setup plan|apply|remove`
+  step). `update.rs` is `apb update` (refused inside a run step, like
+  `apb trust approve`, whose `trust.rs` asks a person at a terminal to type
+  the playbook's id before approving scripts and is an agent's approval
+  without one); `apb list`, `apb validate` and `apb export` take
+  `--scope`. `setup.rs` is `apb setup plan|apply|remove`
   over `apb_mcp::setup`. `health.rs` is `apb health` (the state, `check`
   with exit 3 on hold, a person's `clear`, `mute` and `unmute`, refused
   inside a run step), `prune.rs` is `apb runs prune` (a dry run unless
@@ -1575,12 +1599,32 @@ one supervisor policy reader (`candidate/policy.rs`), the pure statistics
   or an exact machine entry only when registered at that root. A decision
   crosses a detached spawn only in a handoff file in the project's
   `.apb/handoff`, never on argv.
-- Import approval: a version `apb import` wrote with scripts records its
-  import (`VersionProvenance.imported`) and runs only after an approval that
-  names its exact trust digest (`versioning::approval::approve_version`,
-  behind `apb trust approve --digest` and `playbook_approve.digest`); the gate
+- Import approval: a version `apb import` (or an update with changed
+  scripts) wrote with scripts records its import
+  (`VersionProvenance.imported`) and runs only after an approval that names
+  its exact trust digest (`versioning::approval::approve_version`, behind
+  `apb trust approve --digest` and `playbook_approve.digest`); the gate
   refuses it with `imported_scripts_require_approval` for the playbook and
-  every sub-playbook, and `acknowledge_untrusted` does not bypass it.
+  every sub-playbook, and `acknowledge_untrusted` does not bypass it. Such
+  an approval is a person's (`Approver::Person`: `apb trust approve` at an
+  interactive terminal outside a run step, after typing the playbook's id);
+  an agent (MCP `playbook_approve`, the CLI without a terminal) is refused
+  `script_approval_needs_a_person` with the person's command
+  (`approval::person_command`) unless the machine's `policy.yaml` sets
+  `trust.agent_script_approval: allow` (`policy_file::agent_script_approval`, default
+  `deny`, a project only narrowing it, a file that does not read denying,
+  and under a config dir redirected away from the default one only where
+  the default one's file allows it too), and is then recorded
+  `agent_generated`. A run step never approves: `tools::approve_playbook`,
+  the one path of MCP and the CLI, refuses a `StepCaller` whatever the
+  setting. The one decision is `approval::scripts_verdict`, over
+  `versioning::import_record_in`, which fails closed (a sidecar that does
+  not read, or `created_by: import` without its record, waits like a
+  record listing scripts, and a save on top of such an unapproved version
+  is refused); approvals already recorded keep their effect. The rule
+  guards against mistakes and agents acting through apb's surfaces, not
+  against a process that already has the user's shell (design D7 of
+  `openspec/changes/archive/2026-12-03-playbook-scope`).
 - Remembered run input lives in the project (`.apb/memory/<scope>/<id>.json`,
   git-ignored), bound to a digest of the params; a start applies explicit
   input, then compatible remembered values, then defaults. Secret params and

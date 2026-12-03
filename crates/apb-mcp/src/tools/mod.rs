@@ -65,19 +65,49 @@ pub(crate) fn outside_run(
     }
 }
 
+/// The answer of a playbook tool to a `scope` that is neither `project`
+/// nor `global`: a payload, not a tool error, and the one place it is built,
+/// so every playbook tool that takes a scope refuses it alike.
+pub(crate) fn unknown_scope(value: &str) -> serde_json::Value {
+    serde_json::json!({
+        "error": "unknown_scope",
+        "detail": format!("scope must be \"project\" or \"global\", got `{value}`"),
+    })
+}
+
+/// A playbook tool's `scope` argument, read: the store it names (its scope
+/// and the definition parent, `<root>/.apb` or the global store's parent),
+/// or the [`unknown_scope`] answer to return instead.
+pub(crate) enum ScopeArg {
+    Store(apb_core::scope::Scope, std::path::PathBuf),
+    Unknown(serde_json::Value),
+}
+
+/// Reads a playbook tool's `scope`: none and `project` name the project's
+/// store, `global` the global store, any other value is [`ScopeArg::Unknown`].
+pub(crate) fn scope_arg(root: &Path, scope: Option<&str>) -> Result<ScopeArg, ToolError> {
+    use apb_core::scope::Scope;
+    match scope.map(|s| (s, Scope::parse(s))) {
+        None | Some((_, Some(Scope::Project))) => {
+            Ok(ScopeArg::Store(Scope::Project, root.join(".apb")))
+        }
+        Some((_, Some(Scope::Global))) => apb_core::store::global_playbooks_parent()
+            .map(|p| ScopeArg::Store(Scope::Global, p))
+            .ok_or_else(|| ToolError::Engine("no global config dir".into())),
+        Some((other, None)) => Ok(ScopeArg::Unknown(unknown_scope(other))),
+    }
+}
+
 /// A playbook scope argument (`project` or `global`) and the definition
-/// parent it names: `<root>/.apb` or the global store's parent.
+/// parent it names: `<root>/.apb` or the global store's parent. An unknown
+/// value is a tool error here (capture, templates and memory).
 pub(crate) fn scope_parent(
     root: &Path,
     scope: &str,
 ) -> Result<(apb_core::scope::Scope, std::path::PathBuf), ToolError> {
-    use apb_core::scope::Scope;
-    match Scope::parse(scope) {
-        Some(Scope::Project) => Ok((Scope::Project, root.join(".apb"))),
-        Some(Scope::Global) => apb_core::store::global_playbooks_parent()
-            .map(|p| (Scope::Global, p))
-            .ok_or_else(|| ToolError::Engine("no global config dir".into())),
-        None => Err(ToolError::Engine(format!("unknown scope `{scope}`"))),
+    match scope_arg(root, Some(scope))? {
+        ScopeArg::Store(scope, parent) => Ok((scope, parent)),
+        ScopeArg::Unknown(_) => Err(ToolError::Engine(format!("unknown scope `{scope}`"))),
     }
 }
 

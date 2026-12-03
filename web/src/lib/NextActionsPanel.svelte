@@ -251,7 +251,15 @@
 
 {#snippet commandLine(a: NextAction)}
   {@const line = cliLine(a)}
-  {@const editId = a.code === 'patch_playbook' ? givenArg(a, 'id') : undefined}
+  {@const editId =
+    a.code === 'patch_playbook' && givenArg(a, 'scope') === 'project' ? givenArg(a, 'id') : undefined}
+  {#if editId}
+    <!-- A project patch: the editor reads and writes the project's copy. A
+         global patch has its command line only. -->
+    <p class="muted" data-testid="next-action-edit">
+      Change it in the <a href={`#/edit/${encodeURIComponent(workspace)}/${encodeURIComponent(editId)}`}>playbook editor</a>{#if line}, or write the corrected definition to a file and run:{:else}, or with MCP playbook_update.{/if}
+    </p>
+  {/if}
   {#if line}
     <div class="cli" data-testid="next-action-cli">
       <code class="line">{line}</code>
@@ -259,13 +267,7 @@
     </div>
   {:else if a.code.startsWith('supervisor_')}
     <p class="muted" data-testid="next-action-supervisor">The run's supervisor takes this.</p>
-  {:else if editId}
-    <!-- A project run's patch (the only run that gets one): the editor of
-         the playbook, or MCP playbook_update. -->
-    <p class="muted" data-testid="next-action-edit">
-      Change it in the <a href={`#/edit/${encodeURIComponent(workspace)}/${encodeURIComponent(editId)}`}>playbook editor</a>, or with MCP playbook_update.
-    </p>
-  {:else}
+  {:else if !editId}
     <p class="muted" data-testid="next-action-no-line">No command line came with this action.</p>
   {/if}
 {/snippet}

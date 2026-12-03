@@ -382,6 +382,7 @@ fn render_types() -> String {
         apb_core::versioning::BundleOrigin::decl(&cfg),
         apb_core::versioning::ScriptEntry::decl(&cfg),
         apb_core::versioning::ImportProvenance::decl(&cfg),
+        apb_core::versioning::UpdateOrigin::decl(&cfg),
         apb_core::quality::compare::ComparableKey::decl(&cfg),
         apb_core::quality::compare::Tally::decl(&cfg),
         apb_core::quality::compare::CriterionResult::decl(&cfg),

@@ -14,6 +14,10 @@ pub enum VersioningError {
     Schema(String),
     #[error("version conflict: {0}")]
     Conflict(String),
+    /// A write pinned to a base found `current` moved after it read it:
+    /// its version `kept` is on disk, not current and not approved.
+    #[error("version conflict: {detail}")]
+    CurrentMoved { kept: String, detail: String },
     #[error("playbook `{0}` is frozen: definition changes are disabled")]
     Frozen(String),
     /// The launch floor refused the save, or its file does not read.

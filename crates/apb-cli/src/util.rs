@@ -17,6 +17,15 @@ pub(crate) fn open_registry(root: &Path) -> Result<Registry, ExitCode> {
     })
 }
 
+/// Reads a `--scope` value: `project` or `global`; any other value prints
+/// the refusal `apb run` prints and exits 2.
+pub(crate) fn parse_scope(value: &str) -> Result<apb_core::scope::Scope, ExitCode> {
+    apb_core::scope::Scope::parse(value).ok_or_else(|| {
+        eprintln!("--scope must be project or global");
+        ExitCode::from(2)
+    })
+}
+
 pub(crate) fn resolve_port(flag: Option<u16>) -> u16 {
     flag.or_else(|| {
         apb_core::config::GlobalConfig::load()

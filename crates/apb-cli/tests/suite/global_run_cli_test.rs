@@ -707,3 +707,312 @@ fn an_unattended_global_start_reads_the_global_readiness() {
     let run_dir = only_run(dir.path());
     assert_eq!(event_field(&run_dir, "run_provenance", "origin"), "global");
 }
+
+// --- playbook-scope D4: the CLI reads and writes a scope -------------------
+
+/// The `current` of `id` in the store `parent`.
+fn current_in(parent: &Path, id: &str) -> String {
+    fs::read_to_string(parent.join("playbooks").join(id).join("current"))
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+/// Writes `yaml` into a file of `dir` and returns its path.
+fn yaml_file(dir: &Path, yaml: &str) -> PathBuf {
+    let file = dir.join("new.yaml");
+    fs::write(&file, yaml).unwrap();
+    file
+}
+
+#[test]
+fn apb_update_writes_a_new_project_version() {
+    let (dir, cfg) = fixture("dup", "global", false);
+    seed_project(dir.path(), "dup", &dup("dup", "project", false));
+    let file = yaml_file(dir.path(), &dup("dup", "project, repaired", false));
+    apb(cfg.path())
+        .args(["update", "dup"])
+        .arg(&file)
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("updated dup (project) to 1.1.0"));
+    assert_eq!(current_in(&dir.path().join(".apb"), "dup"), "1.1.0");
+    assert_eq!(current_in(cfg.path(), "dup"), "1.0.0");
+}
+
+#[test]
+fn apb_update_with_scope_global_writes_the_global_store() {
+    let (dir, cfg) = fixture("dup", "global", false);
+    seed_project(dir.path(), "dup", &dup("dup", "project", false));
+    let file = yaml_file(dir.path(), &dup("dup", "global, repaired", false));
+    apb(cfg.path())
+        .args(["update", "dup"])
+        .arg(&file)
+        .args(["--scope", "global"])
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("updated dup (global) to 1.1.0"));
+    assert_eq!(current_in(cfg.path(), "dup"), "1.1.0");
+    assert!(!dir.path().join(".apb/playbooks/dup/1.1.0").exists());
+}
+
+#[test]
+fn apb_update_with_scripts_dir_writes_them_and_prints_the_approval() {
+    let (dir, cfg) = fixture("dup", "global", false);
+    let scripts = dir.path().join("scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    fs::write(scripts.join("check.sh"), "exit 0\n").unwrap();
+    let file = yaml_file(dir.path(), &dup("dup", "global, checked", false));
+    apb(cfg.path())
+        .args(["update", "dup"])
+        .arg(&file)
+        .args(["--scope", "global", "--scripts-dir"])
+        .arg(&scripts)
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("check.sh"))
+        .stdout(predicate::str::contains(
+            "apb trust approve dup --scope global --version 1.1.0 --digest sha256:",
+        ));
+    // The test has no terminal: the record names that channel.
+    let sidecar = fs::read_to_string(cfg.path().join("playbooks/dup/meta/1.1.0.yaml")).unwrap();
+    assert!(sidecar.contains("by: cli_unattended"), "{sidecar}");
+}
+
+#[test]
+fn apb_update_refuses_an_unknown_scope() {
+    let (dir, cfg) = fixture("dup", "global", false);
+    let file = yaml_file(dir.path(), &dup("dup", "x", false));
+    apb(cfg.path())
+        .args(["update", "dup"])
+        .arg(&file)
+        .args(["--scope", "team"])
+        .current_dir(dir.path())
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "--scope must be project or global",
+        ));
+    assert_eq!(current_in(cfg.path(), "dup"), "1.0.0");
+}
+
+#[test]
+fn apb_list_with_scope_global_lists_outside_a_project() {
+    let cfg = tempfile::tempdir().unwrap();
+    let nowhere = tempfile::tempdir().unwrap();
+    let vdir = cfg.path().join("playbooks/dup/1.0.0");
+    fs::create_dir_all(&vdir).unwrap();
+    fs::write(vdir.join("playbook.yaml"), dup("dup", "global", false)).unwrap();
+    fs::write(cfg.path().join("playbooks/dup/current"), "1.0.0").unwrap();
+    apb(cfg.path())
+        .args(["list", "--scope", "global"])
+        .current_dir(nowhere.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("dup\tDup\t(current: 1.0.0"));
+}
+
+#[test]
+fn apb_list_with_scope_global_and_no_global_store_says_so() {
+    let cfg = tempfile::tempdir().unwrap();
+    let nowhere = tempfile::tempdir().unwrap();
+    apb(&cfg.path().join("absent"))
+        .args(["list", "--scope", "global"])
+        .current_dir(nowhere.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("no global playbooks"));
+}
+
+#[test]
+fn apb_list_without_a_scope_names_the_global_option() {
+    let (dir, cfg) = fixture("dup", "global", false);
+    apb(cfg.path())
+        .arg("list")
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("no playbooks in .apb/playbooks"))
+        .stdout(predicate::str::contains(
+            "the global store holds 1 playbook(s): apb list --scope global",
+        ));
+}
+
+#[test]
+fn apb_validate_with_scope_global_validates_the_global_copy() {
+    let (dir, cfg) = fixture("dup", "global", false);
+    let bound = dup("dup", "bound", false)
+        .replace(
+            "  - { id: done, type: finish, outcome: success }",
+            "  - { id: work, type: agent_task, prompt: \"do\", expected_duration: 1m, profile: { name: x, scope: project } }\n  - { id: done, type: finish, outcome: success }",
+        )
+        .replace(
+            "  - { from: note, to: done }",
+            "  - { from: note, to: work }\n  - { from: work, to: done }",
+        );
+    fs::write(cfg.path().join("playbooks/dup/1.0.0/playbook.yaml"), &bound).unwrap();
+    seed_project(dir.path(), "dup", &bound);
+    let pdir = dir.path().join(".apb/profiles/x");
+    fs::create_dir_all(&pdir).unwrap();
+    fs::write(
+        pdir.join("profile.yaml"),
+        "name: x\ndescription: test\nexecutor:\n  agent: claude\n  model: haiku\n",
+    )
+    .unwrap();
+    apb(cfg.path())
+        .args(["validate", "dup", "--scope", "global"])
+        .current_dir(dir.path())
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("V14"));
+    apb(cfg.path())
+        .args(["validate", "dup"])
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("V14").not());
+}
+
+#[test]
+fn apb_export_with_scope_global_exports_the_global_version() {
+    let (dir, cfg) = fixture("dup", "the global copy", false);
+    seed_project(dir.path(), "dup", &dup("dup", "the project copy", false));
+    let out = apb(cfg.path())
+        .args(["export", "dup", "--scope", "global"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let bundle: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        bundle["playbook"]
+            .as_str()
+            .unwrap()
+            .contains("the global copy"),
+        "{bundle}"
+    );
+    assert_eq!(bundle["origin"]["scope"], "global");
+}
+
+#[test]
+fn apb_update_and_trust_approve_are_refused_inside_a_run_step() {
+    let (dir, cfg) = fixture("dup", "global", false);
+    let file = yaml_file(dir.path(), &dup("dup", "global, from a step", false));
+    apb(cfg.path())
+        .args(["update", "dup"])
+        .arg(&file)
+        .args(["--scope", "global"])
+        .env("APB_RUN_ID", "some-run")
+        .current_dir(dir.path())
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("`apb update` is refused"))
+        .stderr(predicate::str::contains("run step"));
+    assert_eq!(current_in(cfg.path(), "dup"), "1.0.0");
+    assert!(!cfg.path().join("playbooks/dup/1.1.0").exists());
+    apb(cfg.path())
+        .args(["trust", "approve", "dup", "--scope", "global"])
+        .env("APB_HOST_TASK", "some-task")
+        .current_dir(dir.path())
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("`apb trust approve` is refused"));
+}
+
+/// An id only the global store holds is not found without `--scope
+/// global`: no fallback on update, validate or export.
+#[test]
+fn an_id_only_the_global_store_holds_is_not_found_without_a_scope() {
+    let (dir, cfg) = fixture("dup", "global", false);
+    let file = yaml_file(dir.path(), &dup("dup", "global, changed", false));
+    apb(cfg.path())
+        .args(["update", "dup"])
+        .arg(&file)
+        .current_dir(dir.path())
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("not found"));
+    apb(cfg.path())
+        .args(["validate", "dup"])
+        .current_dir(dir.path())
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("not found"));
+    apb(cfg.path())
+        .args(["export", "dup"])
+        .current_dir(dir.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not found"));
+    assert_eq!(current_in(cfg.path(), "dup"), "1.0.0");
+}
+
+/// `--scripts-dir` takes a directory of regular files with UTF-8 names:
+/// a file, a symbolic link inside it and a name that is not UTF-8 are each
+/// refused, and nothing is written.
+#[cfg(unix)]
+#[test]
+fn apb_update_refuses_a_scripts_dir_it_cannot_carry() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let (dir, cfg) = fixture("dup", "global", false);
+    let file = yaml_file(dir.path(), &dup("dup", "global, checked", false));
+    let plain = dir.path().join("plain.sh");
+    fs::write(&plain, "exit 0\n").unwrap();
+    let linked = dir.path().join("linked");
+    fs::create_dir_all(&linked).unwrap();
+    std::os::unix::fs::symlink(&plain, linked.join("check.sh")).unwrap();
+    let odd = dir.path().join("odd");
+    fs::create_dir_all(&odd).unwrap();
+    fs::write(
+        odd.join(std::ffi::OsStr::from_bytes(b"check\xff.sh")),
+        "exit 0\n",
+    )
+    .unwrap();
+    for (what, scripts, says) in [
+        ("a file", &plain, "is not a directory"),
+        ("a symbolic link", &linked, "regular files only"),
+        ("a name that is not UTF-8", &odd, "regular files only"),
+    ] {
+        apb(cfg.path())
+            .args(["update", "dup"])
+            .arg(&file)
+            .args(["--scope", "global", "--scripts-dir"])
+            .arg(scripts)
+            .current_dir(dir.path())
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("update refused: --scripts-dir"))
+            .stderr(predicate::str::contains(says));
+        assert!(
+            !cfg.path().join("playbooks/dup/1.1.0").exists(),
+            "{what} wrote a version"
+        );
+    }
+}
+
+/// Without a global store, `apb validate --scope global` validates nothing
+/// like `apb list --scope global` lists nothing; a named playbook is not
+/// there.
+#[test]
+fn apb_validate_with_scope_global_and_no_global_store() {
+    let cfg = tempfile::tempdir().unwrap();
+    let nowhere = tempfile::tempdir().unwrap();
+    let absent = cfg.path().join("absent");
+    apb(&absent)
+        .args(["validate", "--scope", "global"])
+        .current_dir(nowhere.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("no global playbooks"));
+    apb(&absent)
+        .args(["validate", "dup", "--scope", "global"])
+        .current_dir(nowhere.path())
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(
+            "dup: error playbook `dup` not found",
+        ));
+}
