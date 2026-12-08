@@ -379,7 +379,7 @@ one supervisor policy reader (`candidate/policy.rs`), the pure statistics
   retries, the provider chain, the per-run cache and the `ApiKey` wrapper; the `testing` feature adds a
   multi-response HTTP stub. Knows nothing about runs.
 - `apb-mcp-client` (package `agentic-playbooks-mcp-client`) - a blocking client of the Model Context Protocol over
-  stdio and Streamable HTTP over rmcp `=3.11.0` (the version `apb-mcp`
+  stdio and Streamable HTTP over rmcp `=3.12.1` (the version `apb-mcp`
   pins), depending on `apb-core`
   only (core <- mcp-client <- engine): `Session` with its own runtime on its
   own thread (`connect` in `auto`, `modern` or `legacy`, `list_tools` as

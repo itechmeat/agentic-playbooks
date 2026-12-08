@@ -16,7 +16,7 @@ ignore-dev-dependencies = true
 max-depth = 1
 # cargo-about's built-in clarifications for crates whose license files need
 # special handling.
-workarounds = ["chrono", "clap", "ring", "rustix", "rustls", "prost"]
+workarounds = ["chrono", "clap", "rustix", "rustls", "prost"]
 # The apb workspace crates themselves are covered by LICENSE.
 private = { ignore = true }
 

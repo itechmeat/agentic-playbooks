@@ -1,8 +1,8 @@
 //! Slice-3 smtp execution tests. A blocking std-thread SMTP listener records
 //! the whole conversation (EHLO, MAIL/RCPT/DATA, QUIT) so we can assert on the
 //! rendered envelope and MIME structure without a network or a real TLS stack.
-//! STARTTLS itself is not exercised here (a real handshake needs a self-signed
-//! cert); live smoke tests cover real TLS. Because AUTH transmits a password,
+//! STARTTLS is exercised only up to the ClientHello (a whole handshake needs a
+//! certificate); live smoke tests cover real TLS. Because AUTH transmits a password,
 //! it is refused over a plaintext connection, so these offline tests exercise
 //! only the credential-less (unauthenticated-relay) send and verify paths; the
 //! authenticated paths now run only under TLS and are covered by the env-gated
@@ -23,6 +23,8 @@ use apb_core::secret::Secret;
 use apb_engine::connector::call::CallErrorCode;
 use apb_engine::connector::smtp::{SmtpBuild, build};
 use serde_json::json;
+
+use crate::common;
 
 /// What the listener recorded, for assertions.
 #[derive(Default, Clone)]
@@ -319,6 +321,58 @@ fn absent_host_still_fails_loudly() {
     acct.remove("host");
     let err = build(&spec, &acct, &args, &BTreeMap::new(), Vec::new(), false, 15).unwrap_err();
     assert_eq!(err.code, CallErrorCode::Config);
+}
+
+#[test]
+fn starttls_offers_the_post_quantum_key_share_of_aws_lc_rs() {
+    // The plaintext opening up to STARTTLS, then the ClientHello. Only the
+    // aws-lc-rs provider offers X25519MLKEM768, so offering it first proves
+    // lettre builds the upgrade on that provider.
+    let srv = common::client_hello::HelloCatcher::spawn(|stream| {
+        let mut w = stream.try_clone().unwrap();
+        let mut lines = BufReader::new(stream);
+        w.write_all(b"220 localhost ESMTP\r\n").unwrap();
+        let mut line = String::new();
+        lines.read_line(&mut line).unwrap();
+        assert!(line.to_uppercase().starts_with("EHLO"), "{line}");
+        w.write_all(b"250-localhost\r\n250 STARTTLS\r\n").unwrap();
+        line.clear();
+        lines.read_line(&mut line).unwrap();
+        assert!(line.to_uppercase().starts_with("STARTTLS"), "{line}");
+        w.write_all(b"220 2.0.0 Ready to start TLS\r\n").unwrap();
+    });
+    let spec: SmtpSpec = yaml_serde::from_str(
+        "connection:\n  host: \"{{account.host}}\"\n  port: \"{{account.port}}\"\n  use_tls: \"{{account.use_tls}}\"\n  username: \"{{account.username}}\"\n  password: \"{{secret.password}}\"\nverify: true\n",
+    )
+    .unwrap();
+    let call = match build(
+        &spec,
+        &account_no_creds(&srv.host, srv.port, true),
+        &json!({}),
+        &BTreeMap::new(),
+        Vec::new(),
+        false,
+        15,
+    )
+    .unwrap()
+    {
+        SmtpBuild::Call(c) => c,
+        _ => panic!("expected a call"),
+    };
+    // A failed upgrade is the STARTTLS stage's `service` error.
+    let err = call.send().unwrap_err();
+    assert_eq!(err.code, CallErrorCode::Service, "message: {}", err.message);
+    assert!(err.message.contains("STARTTLS"), "message: {}", err.message);
+    let groups = common::client_hello::key_share_groups(&srv.record());
+    assert_eq!(
+        groups.first(),
+        Some(&common::client_hello::X25519MLKEM768),
+        "key shares offered: {groups:04x?}"
+    );
+    assert!(
+        groups.contains(&common::client_hello::X25519),
+        "{groups:04x?}"
+    );
 }
 
 #[test]

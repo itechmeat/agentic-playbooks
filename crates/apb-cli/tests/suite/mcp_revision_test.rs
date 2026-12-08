@@ -403,3 +403,52 @@ fn a_2026_07_28_request_without_meta_is_refused() {
     stop(child);
     assert_eq!(list["error"]["code"], json!(-32602), "{list}");
 }
+
+/// rmcp 3.12 answers a request line past its 16 MiB line limit with
+/// `-32600` when the start of the line names its `id` and `method`; apb
+/// 1.0 (rmcp 3.11) dropped the line unanswered, so the host waited forever.
+/// The session goes on in both.
+#[test]
+fn an_oversized_request_line_is_answered_invalid_request() {
+    let dir = project();
+    let (child, mut stdin, rx) = start_mcp_raw(dir.path(), &[]);
+    let init = call(&mut stdin, &rx, 1, &initialize("2025-06-18"));
+    assert!(init.get("result").is_some(), "{init}");
+    send(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    );
+    let pad = "x".repeat(17 * 1024 * 1024);
+    let big = call(
+        &mut stdin,
+        &rx,
+        2,
+        &format!(
+            r#""method":"tools/call","params":{{"name":"playbook_howto","arguments":{{"pad":"{pad}"}}}}"#
+        ),
+    );
+    let ping = call(&mut stdin, &rx, 3, r#""method":"ping""#);
+    stop(child);
+    assert_eq!(big["error"]["code"], json!(-32600), "{big}");
+    assert_eq!(ping["result"], json!({}), "{ping}");
+}
+
+/// rmcp 3.12 drops a notification that arrives before the first request
+/// and keeps waiting for `initialize`; apb 1.0 (rmcp 3.11) ended the
+/// session on it.
+#[test]
+fn a_notification_before_initialize_does_not_end_the_session() {
+    let dir = project();
+    let (child, mut stdin, rx) = start_mcp_raw(dir.path(), &[]);
+    send(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    );
+    let init = call(&mut stdin, &rx, 1, &initialize("2025-06-18"));
+    stop(child);
+    assert_eq!(
+        init["result"]["protocolVersion"],
+        json!("2025-06-18"),
+        "{init}"
+    );
+}

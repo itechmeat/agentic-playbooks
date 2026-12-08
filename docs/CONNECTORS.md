@@ -1270,6 +1270,12 @@ carries another attempt's `APB_ATTEMPT_TOKEN` (an agent left behind by an
 earlier attempt). A send also needs the token itself: a call that names no
 attempt may read and write, but not send once in an attempt's name.
 
+Every TLS client apb speaks through (the IMAP, SMTP and HTTP connectors, OAuth,
+and MCP over HTTP) offers a post-quantum key share (X25519MLKEM768) first, which
+makes the first TLS message about 1.2 KB larger. A TLS-inspecting proxy or an
+old server that cannot handle it shows up as a `network` or `service` connector
+error during the handshake. There is no setting to turn it off.
+
 Besides an `error_when` reclassification, `incomplete_response` is the
 failure a 2xx can produce on a `read_only` function. A response body that was cut at the read cap, or whose
 read failed partway through, must not pass as complete data: the call fails

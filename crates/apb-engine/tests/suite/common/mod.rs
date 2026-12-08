@@ -10,6 +10,7 @@ use apb_engine::event::{Event, EventPayload};
 
 #[cfg(unix)]
 pub mod bare_remote;
+pub mod client_hello;
 
 /// One process-wide lock serializing every test that mutates shared env
 /// (`APB_AGENT_CMD`, `APB_CONFIG_DIR`, `HOME`, `PATH`,

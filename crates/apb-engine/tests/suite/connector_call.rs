@@ -439,6 +439,52 @@ fn rate_limited_carries_retry_after() {
 }
 
 #[test]
+fn https_offers_the_post_quantum_key_share_of_aws_lc_rs() {
+    // ureq's first bytes to an https URL are its ClientHello. Only the
+    // aws-lc-rs provider offers X25519MLKEM768, so offering it first proves
+    // the HTTP executor builds its TLS on that provider.
+    let _lock = common::env_lock();
+    let run = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    seed_secret(root.path());
+
+    let server = common::client_hello::HelloCatcher::spawn(|_| {});
+    let base_url = format!("https://{}:{}", server.host, server.port);
+    seed_run(
+        run.path(),
+        vec![account(&base_url)],
+        &["acct1"],
+        &["list_items"],
+        None,
+    );
+
+    let (value, ok) = call(
+        run.path(),
+        root.path(),
+        "list_items",
+        None,
+        serde_json::json!({}),
+        false,
+    );
+    assert!(!ok, "a closed handshake cannot succeed: {value}");
+    assert_eq!(
+        value["error"]["code"],
+        serde_json::json!("network"),
+        "{value}"
+    );
+    let groups = common::client_hello::key_share_groups(&server.record());
+    assert_eq!(
+        groups.first(),
+        Some(&common::client_hello::X25519MLKEM768),
+        "key shares offered: {groups:04x?}"
+    );
+    assert!(
+        groups.contains(&common::client_hello::X25519),
+        "{groups:04x?}"
+    );
+}
+
+#[test]
 fn redirect_maps_to_service_with_message() {
     let _lock = common::env_lock();
     let run = tempfile::tempdir().unwrap();

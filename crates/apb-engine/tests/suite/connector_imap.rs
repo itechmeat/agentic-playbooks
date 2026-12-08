@@ -2,8 +2,9 @@
 //! IMAP listener records every client line so we can assert the silent-read
 //! guarantee directly: read ops open with `EXAMINE` (never `SELECT`), content is
 //! fetched only with `BODY.PEEK[]`, and no composed FETCH carries a bare
-//! `BODY[`. TLS is not exercised here (a real handshake needs a self-signed
-//! cert); every listener speaks plaintext on 127.0.0.1:0 with `use_tls: false`.
+//! `BODY[`. The scripted listeners speak plaintext on 127.0.0.1:0 with
+//! `use_tls: false`; TLS is exercised only up to the ClientHello (a whole
+//! handshake needs a certificate), which names the crypto provider.
 //!
 //! No process-global state is touched (each test binds its own listener), so no
 //! shared env lock is needed.
@@ -854,6 +855,32 @@ fn connection_refused_maps_to_network() {
     );
     let err = call.send().unwrap_err();
     assert_eq!(err.code, CallErrorCode::Network, "message: {}", err.message);
+}
+
+#[test]
+fn tls_offers_the_post_quantum_key_share_of_aws_lc_rs() {
+    // Implicit TLS: the client's first bytes are its ClientHello. Only the
+    // aws-lc-rs provider offers X25519MLKEM768, so offering it first proves
+    // the connector builds its TLS on that provider.
+    let srv = common::client_hello::HelloCatcher::spawn(|_| {});
+    let spec = spec_yaml("verify", "  {}\n");
+    let mut acct = account(&srv.host, srv.port, "password");
+    acct.insert("use_tls".into(), "true".into());
+    // Throwaway secret for the local listener, built at run time so no literal is stored.
+    let pw = format!("throwaway-{}-{}", srv.port, std::process::id());
+    let call = build_call(&spec, &acct, &json!({}), &secrets(&pw));
+    let err = call.send().unwrap_err();
+    assert_eq!(err.code, CallErrorCode::Network, "message: {}", err.message);
+    let groups = common::client_hello::key_share_groups(&srv.record());
+    assert_eq!(
+        groups.first(),
+        Some(&common::client_hello::X25519MLKEM768),
+        "key shares offered: {groups:04x?}"
+    );
+    assert!(
+        groups.contains(&common::client_hello::X25519),
+        "{groups:04x?}"
+    );
 }
 
 #[test]

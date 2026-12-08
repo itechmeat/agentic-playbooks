@@ -39,11 +39,15 @@ sha2 = "0.11"
 hmac = "0.13"
 uuid = { version = "1", features = ["v4"] }
 percent-encoding = "2"
-ureq = { version = "3", features = ["json"] }
+# 3.6 is the first ureq whose `rustls` feature uses the aws-lc-rs provider,
+# the one rustls provider the workspace links (see `rustls` below).
+ureq = { version = "3.6", features = ["json"] }
 regex = "1"
 jsonschema = { version = "0.63", default-features = false }
 shell-words = "1"
-lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls-tls", "hostname"] }
+# `rustls` with the `aws-lc-rs` provider and the Mozilla roots: what
+# `rustls-tls` gives, minus its `ring` provider.
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls", "aws-lc-rs", "webpki-roots", "hostname"] }
 globset = "0.4"
 # Server-mode API keys and session tokens (spec 2026-08-16-server-mode-design):
 # CSPRNG bytes, unpadded base64url encoding, and a constant-time comparison for
@@ -60,5 +64,8 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 # (BODY.PEEK, EXAMINE) enforced by the engine.
 imap = { version = "2.4", default-features = false }
 mail-parser = "1.0"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# One crypto provider for every TLS client in the binary: aws-lc-rs, which
+# reqwest (self-update), ureq and lettre use too. rustls 0.23.48 deprecates
+# the ring provider (no post-quantum key exchange), so nothing enables it.
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12", "logging"] }
 rustls-platform-verifier = "0.7"

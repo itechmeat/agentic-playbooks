@@ -328,11 +328,11 @@ impl ImapCall {
     /// handshake failure is a `network` error (spec 3.4).
     fn wrap_tls(&self, tcp: TcpStream) -> Result<RustlsStream, CallError> {
         use rustls_platform_verifier::BuilderVerifierExt;
-        // The provider is named explicitly (ring, the backend the workspace
-        // builds) rather than left to `ClientConfig::builder()`: in the `apb`
-        // binary reqwest unifies `aws_lc_rs` onto rustls as well, so the
-        // process default would be ambiguous (or aws-lc-rs).
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        // The provider is named explicitly rather than left to the process
+        // default: aws-lc-rs, the one provider the workspace builds (reqwest,
+        // ureq and lettre use it too), which offers the post-quantum hybrid
+        // key exchange first.
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| self.tls_err(format!("imap TLS provider setup failed: {e}")))?
