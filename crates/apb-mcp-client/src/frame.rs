@@ -210,7 +210,7 @@ pub(crate) const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 /// which rmcp also strips, and nothing else around the object; no byte
 /// order mark; valid UTF-8; one JSON object with no member named twice at
 /// any depth; `jsonrpc` `"2.0"`; and one frame shape by the pinned rmcp's
-/// rule (`src/model.rs` lines 853 to 910, the same in 3.9.0 and 3.11.0)
+/// rule (`src/model.rs` lines 853 to 910, the same in 3.9.0, 3.11.0 and 3.12.1)
 /// with a well-typed id. `Err` names why; the caller then forwards nothing
 /// of the line and ends the session.
 pub(crate) fn incoming(line: &[u8]) -> Result<Incoming, &'static str> {
