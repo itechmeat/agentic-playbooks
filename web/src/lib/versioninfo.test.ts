@@ -90,9 +90,27 @@ describe('imported versions', () => {
     saved.provenance!.created_by = 'user'
     expect(provenanceLabel(saved)).toBe('minor, with imported scripts')
   })
+  it('names the channel of an update that changed the scripts, never a person', () => {
+    const label = (by: string) => {
+      const v = imported()
+      v.provenance!.imported!.update = { by, base_version: '1.0.0' }
+      return provenanceLabel(v)
+    }
+    expect(label('mcp')).toBe('scripts from an update through MCP playbook_update')
+    expect(label('terminal')).toBe('scripts from an update through apb update at a terminal')
+    expect(label('cli_unattended')).toBe('scripts from an update through apb update without a terminal')
+    expect(label('mcp')).not.toContain('person')
+  })
+  it('labels a save that kept the scripts of an unapproved update', () => {
+    const saved = imported()
+    saved.provenance!.imported!.update = { by: 'mcp', base_version: '1.0.0' }
+    saved.provenance!.created_by = 'user'
+    expect(provenanceLabel(saved)).toBe('minor, with scripts from an update')
+  })
   it('hints the approval without a digest that may be stale', () => {
     const hint = approvalHint('p', '2.0.0')
     expect(hint).toContain('apb trust approve p --version 2.0.0')
     expect(hint).not.toContain('sha256:')
+    expect(approvalHint('p', '2.0.0', 'global')).toContain('apb trust approve p --scope global --version 2.0.0')
   })
 })

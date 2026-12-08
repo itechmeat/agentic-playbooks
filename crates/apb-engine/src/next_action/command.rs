@@ -265,8 +265,7 @@ impl Values<'_> {
 }
 
 /// The command line of `action`, with the values the caller `chose`; `None`
-/// for an action the CLI has no command for (the supervisor's, and a patch
-/// of a playbook).
+/// for an action the CLI has no command for (the supervisor's).
 pub fn render(action: &NextAction, chosen: &BTreeMap<String, String>) -> Option<CliCommand> {
     let v = Values { action, chosen };
     let run = Some(action.run_id.clone());
@@ -349,12 +348,21 @@ pub fn render(action: &NextAction, chosen: &BTreeMap<String, String>) -> Option<
             b = Builder::new(&["runs"]);
             b.positional(run);
         }
-        // The CLI has no update of a playbook: the patch is MCP
-        // `playbook_update` or the dashboard's editor.
+        // `apb update` takes the corrected definition from a file the
+        // person writes: the line names it as a placeholder and never runs
+        // as printed.
+        ActionCode::PatchPlaybook => {
+            b = Builder::new(&["update"]);
+            let scope = v.get("scope", &mut b);
+            b.option("scope", scope);
+            let id = v.get("id", &mut b);
+            b.positional(id);
+            b.runnable = false;
+            b.positional(Some(Word::placeholder("<file>".to_string())));
+        }
         ActionCode::SupervisorRetryNode
         | ActionCode::SupervisorContinueFrom
-        | ActionCode::SupervisorAbort
-        | ActionCode::PatchPlaybook => return None,
+        | ActionCode::SupervisorAbort => return None,
     }
     Some(b.finish())
 }

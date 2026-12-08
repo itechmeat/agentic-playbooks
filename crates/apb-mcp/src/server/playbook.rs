@@ -15,18 +15,18 @@ use crate::tools;
 #[tool_router(router = playbook_router, vis = "pub(crate)")]
 impl WfMcp {
     #[tool(
-        description = "List playbooks available in the project registry",
+        description = "List the playbooks of the project registry, or of the global store with scope: \"global\". Each entry carries its scope (project or global).",
         annotations(read_only_hint = true)
     )]
     pub(crate) async fn playbook_list(
         &self,
-        Parameters(WorkspaceArg { workspace }): Parameters<WorkspaceArg>,
+        Parameters(PlaybookListArgs { workspace, scope }): Parameters<PlaybookListArgs>,
     ) -> CallToolResult {
         let root = match self.effective_root(workspace.as_deref()) {
             Ok(r) => r,
             Err(e) => return to_call_tool_result(Ok(e)),
         };
-        to_call_tool_result(tools::playbook_list(&root))
+        to_call_tool_result(tools::playbook_list(&root, scope.as_deref()))
     }
 
     #[tool(
@@ -344,7 +344,7 @@ impl WfMcp {
     }
 
     #[tool(
-        description = "Activate a playbook after a successful trial or explicit user confirmation: the digest becomes trusted and the lifecycle active. A version imported with scripts needs digest, its exact trust digest: without it the answer is digest_required with the digest and the scripts; show them to the user and approve again with that digest only after they agree. A digest that is not the content now is digest_mismatch.",
+        description = "Activate a playbook after a successful trial or explicit user confirmation: the digest becomes trusted and the lifecycle active. A version an import or an update wrote with scripts is the person's to approve: the answer is script_approval_needs_a_person with the digest, the scripts and the command the person runs at a terminal; show them to the user. Only where the machine's policy.yaml sets trust.agent_script_approval: allow do you approve such a version, by digest, its exact trust digest: without it the answer is digest_required with the digest and the scripts; show them to the user and approve again with that digest only after they agree. A digest that is not the content now is digest_mismatch. Refused inside a run step, whatever the setting.",
         annotations(destructive_hint = true)
     )]
     pub(crate) async fn playbook_approve(
@@ -363,11 +363,12 @@ impl WfMcp {
             version.as_deref(),
             scope,
             digest.as_deref(),
+            &apb_core::step_env::StepCaller::from_env(),
         ))
     }
 
     #[tool(
-        description = "Get a playbook definition by id and optional version. detail selects the shape: \"summary\" (default) returns the compact interface (id/name/version/schema, params, nodes without prompt bodies, edges, supervisor interface) sized for MCP injection; \"full\" returns the complete authoring payload (yaml + full playbook + layout) for editing. An unknown detail value falls back to summary. estimate: true adds `estimate`, how long a run of this version takes and what it spends (time, tokens, cost, the nodes with no estimate) from comparable past runs in the workspace: the read-only way to show it before a start.",
+        description = "Get a playbook definition by id and optional version. An id without scope is the project's playbook; scope: \"global\" reads the global store. detail selects the shape: \"summary\" (default) returns the compact interface (id/name/version/schema, params, nodes without prompt bodies, edges, supervisor interface) sized for MCP injection; \"full\" returns the complete authoring payload (yaml + full playbook + layout) for editing, with the version's scripts (path, sha256, bytes, executable, and the text of a UTF-8 script of at most 1 MiB). An unknown detail value falls back to summary. estimate: true adds `estimate`, how long a run of this version takes and what it spends (time, tokens, cost, the nodes with no estimate) from comparable past runs in the workspace: the read-only way to show it before a start.",
         annotations(read_only_hint = true)
     )]
     pub(crate) async fn playbook_get(
@@ -378,6 +379,7 @@ impl WfMcp {
             workspace,
             detail,
             estimate,
+            scope,
         }): Parameters<PlaybookGetArgs>,
     ) -> CallToolResult {
         let root = match self.effective_root(workspace.as_deref()) {
@@ -389,31 +391,43 @@ impl WfMcp {
             &id,
             version.as_deref(),
             tools::DetailMode::from_arg(detail.as_deref()),
+            scope.as_deref(),
         );
         // The estimate is an optional extra: a failure to read it is
-        // reported inside it, the definition is returned all the same.
+        // reported inside it, the definition is returned all the same. An
+        // unknown scope's answer carries none.
         to_call_tool_result(got.map(|mut out| {
-            if estimate == Some(true) {
-                out["estimate"] = tools::budget::playbook_estimate(&root, &id, version.as_deref())
-                    .unwrap_or_else(|e| json!({ "error": e.to_string() }));
+            let read_scope = out["scope"]
+                .as_str()
+                .and_then(apb_core::scope::Scope::parse);
+            if estimate == Some(true)
+                && let Some(read_scope) = read_scope
+            {
+                out["estimate"] =
+                    tools::budget::playbook_estimate(&root, &id, version.as_deref(), read_scope)
+                        .unwrap_or_else(|e| json!({ "error": e.to_string() }));
             }
             out
         }))
     }
 
     #[tool(
-        description = "Validate a playbook definition and return the list of issues",
+        description = "Validate a playbook definition and return the list of issues. An id without scope is the project's playbook; scope: \"global\" validates the global one with the rules of a global playbook. The answer carries the scope.",
         annotations(read_only_hint = true)
     )]
     pub(crate) async fn playbook_validate(
         &self,
-        Parameters(PlaybookIdArgs { id, workspace }): Parameters<PlaybookIdArgs>,
+        Parameters(PlaybookValidateArgs {
+            id,
+            workspace,
+            scope,
+        }): Parameters<PlaybookValidateArgs>,
     ) -> CallToolResult {
         let root = match self.effective_root(workspace.as_deref()) {
             Ok(r) => r,
             Err(e) => return to_call_tool_result(Ok(e)),
         };
-        to_call_tool_result(tools::playbook_validate(&root, &id))
+        to_call_tool_result(tools::playbook_validate(&root, &id, scope.as_deref()))
     }
 
     #[tool(
@@ -429,7 +443,15 @@ impl WfMcp {
 
     #[tool(
         description = concat!(
-            "Update an existing playbook by creating a new minor version",
+            "Update an existing playbook by creating a new minor version.",
+            " An id without scope is the project's playbook; scope: \"global\" writes the global store.",
+            " An update keeps the base version's scripts unless scripts is given: scripts writes files over them",
+            " (each path relative to scripts/, read them first with playbook_get detail full), remove_scripts deletes some,",
+            " and every other script is kept. Changed scripts wait for a digest approval: the answer then carries",
+            " approval digest_required, the digest, the scripts, the command a person runs to approve them and an",
+            " instruction; show the scripts to the person. A person approves them at a terminal; you approve them",
+            " with playbook_approve (id, version, scope, digest) only where the instruction says this machine lets",
+            " an agent, and only after the person agreed.",
             " ",
             apb_engine::driver_repair_contract!()
         ),
@@ -437,9 +459,41 @@ impl WfMcp {
     )]
     pub(crate) async fn playbook_update(
         &self,
-        Parameters(PlaybookWriteArgs { id, yaml }): Parameters<PlaybookWriteArgs>,
+        Parameters(PlaybookUpdateArgs {
+            id,
+            yaml,
+            scope,
+            scripts,
+            remove_scripts,
+        }): Parameters<PlaybookUpdateArgs>,
     ) -> CallToolResult {
-        to_call_tool_result(tools::playbook_update(&self.root, &id, &yaml))
+        let scripts = match (scripts, remove_scripts) {
+            (None, None) => tools::UpdateScripts::Keep,
+            (write, remove) => tools::UpdateScripts::Change {
+                write: write
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|s| {
+                        apb_core::bundle::BundleScript::from_text(
+                            &s.path,
+                            &s.content,
+                            s.executable.unwrap_or(false),
+                        )
+                    })
+                    .collect(),
+                remove: remove.unwrap_or_default(),
+            },
+        };
+        to_call_tool_result(tools::update(
+            &self.root,
+            &tools::UpdateRequest {
+                id: &id,
+                yaml: &yaml,
+                scope: scope.as_deref(),
+                scripts,
+                via: apb_core::versioning::UpdateVia::Mcp,
+            },
+        ))
     }
 
     #[tool(

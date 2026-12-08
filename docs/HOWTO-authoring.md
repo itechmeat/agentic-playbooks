@@ -26,6 +26,22 @@ none when the bundle lists none):
 then nothing is written, the current version and its trust stay as they are,
 and the answer says `unchanged: true`.
 
+A playbook id names the project's copy unless a `scope` says otherwise: on
+every tool an id without `scope` is the project's playbook, and `scope:
+"global"` reads (`playbook_get`, `playbook_list`, `playbook_validate`) or
+writes (`playbook_update`) the global store instead, never a project
+playbook of the same id. On the CLI, `apb update <id> <file>`, `apb list`,
+`apb validate` and `apb export` take `--scope project|global` the same way.
+An update writes a new minor version on the version `current` named when it
+read it, and moves `current` only while it still names that version; when
+another update moved `current` meanwhile, the answer is a conflict and the
+new version is kept, not current. An update keeps the base version's
+scripts: the files under its `scripts/` are carried into the new version
+unchanged unless the update changes them (`scripts` and `remove_scripts`
+of `playbook_update`, `--scripts-dir` of `apb update`, see "Sharing a
+playbook" below). `playbook_get` with `detail: full` lists the version's
+scripts, with the text of each UTF-8 script of at most 1 MiB.
+
 `apb export` writes one version as a single bundle file: the YAML, the editor
 layout and every regular file under the version's `scripts/` (bundle format
 2; a version over the scripts limits, or one holding symlinks, refuses to
@@ -3743,17 +3759,22 @@ When a run you drive ends failed, repairing it is your job. `run_wait`,
 - `playbook_id`, `playbook_version` and `scope`: the definition the run
   executed (the version a patch migrated it to included);
 - `params`: the run's params, sensitive values redacted;
-- `patchable` and, when it is false, `why_not`: a project playbook can be
-  patched; a global one cannot be updated by this apb version, a playbook
-  that ships with apb (id `apb-...`) is reported as an apb defect instead,
-  and a run that read external data (`external_data: true`) does not steer
-  a playbook change, whatever its scope.
+- `patchable` and, when it is false, `why_not`: a project or a global
+  playbook can be patched, where it lives (`scope`); a playbook that ships
+  with apb (id `apb-...`) is reported as an apb defect instead, in either
+  scope, and a run that read external data (`external_data: true`) does not
+  steer a playbook change, whatever its scope.
 
 `next_actions` leads with the repair, after any send nobody knows went out:
 
-1. `patch_playbook` (project runs that did not read external data): read the definition with `playbook_get`
-   (`detail: full`), change what failed, and write a new version with
-   `playbook_update`; or use the dashboard's editor.
+1. `patch_playbook` (project and global runs that did not read external
+   data): read the definition with `playbook_get` (`detail: full`, its
+   scripts included) and the action's `scope`, change what failed, and write
+   a new version with `playbook_update` and the same `scope`; `scripts`
+   corrects a script when the cause is in one. A global playbook is patched
+   in the global store, never through a project playbook of the same id. On
+   the CLI the action reads `apb update --scope=<scope> <id> <file>`; the
+   dashboard also links the editor for a project playbook.
 2. `rerun_from_run`: start the playbook again as a new run linked to this one,
    `playbook_run` with `continued_from` (`apb run <id> --scope <scope>
    --continued-from <run>`). Give the redacted params again; a param left out
@@ -5970,19 +5991,20 @@ The version an import writes records where it came from (`created_by:
 import`, the bundle digest, the file's base name, the declared id and
 version, the scripts by sha256 and the final trust digest); the dashboard's
 version history shows "imported from <file>". A version imported with
-scripts carries code nobody on this machine wrote, so it runs only after an
-approval that names its exact digest, for the playbook and every
-sub-playbook:
+scripts carries code nobody on this machine wrote, so it runs only after a
+person's approval that names its exact digest, for the playbook and every
+sub-playbook, given at an interactive terminal outside a run step:
 
 ```sh
 apb trust approve <id> --version <version> --digest <digest>
 ```
 
-(MCP: `playbook_approve` with `digest`). Without a digest the approval is
-refused and prints the digest and the scripts as they are now; an
-acknowledge at start does not stand in for it (refusal
-`imported_scripts_require_approval`), and a script changed after the approval
-needs a new one. The rule holds for every way a version runs: a trial
+The command lists the scripts and the digest and asks the person to type
+the playbook's id; only then is the approval recorded, as the person's.
+Without a digest the approval is refused and prints the digest and the
+scripts as they are now; an acknowledge at start does not stand in for it
+(refusal `imported_scripts_require_approval`), and a script changed after the
+approval needs a new one. The rule holds for every way a version runs: a trial
 (`playbook_trial`) and a sub-playbook child are refused the same way. It
 follows the scripts too: a version saved or patched on top of an imported
 version nobody approved yet keeps the import record, so it needs the same
@@ -5990,11 +6012,83 @@ approval by digest. Once an imported version is approved, a save that
 carries its scripts unchanged is trusted like any save. The dashboard marks
 a waiting version "awaiting approval".
 
-Over MCP this approval records consent; it does not stop an agent. The
-refusal names the digest, so an agent can approve by sending it back: the
-tool asks the agent to show the scripts to the person first, and the
-approval is recorded as the agent's (`agent_generated`). A person approves
-on the CLI or the dashboard by naming the digest themselves.
+An agent does not approve such scripts: MCP `playbook_approve`, and `apb
+trust approve` without an interactive terminal, are refused
+`script_approval_needs_a_person` with the digest, the scripts and the command
+above, which the agent shows the person. The dashboard does not approve
+scripts either; it shows the same command. A machine that runs agents with
+full autonomy can let them approve such scripts in its `policy.yaml`
+(`trust.agent_script_approval: allow`, docs/GUARDRAILS.md "Who approves
+scripts"); an agent then approves by naming the digest, and the approval is
+recorded as the agent's (`agent_generated`), never as a person's. A run step
+never approves, whatever the setting, and an agent whose config dir is
+redirected away from the default one is held to the default one's
+`policy.yaml` too. An approval recorded before this rule, by anyone, keeps
+its effect. A version whose provenance sidecar does not read, or names an
+import without its record, waits for the same approval, and a save on top
+of it is refused until a person approves it.
+
+### Updating a playbook, in the project or the global store
+
+An existing playbook gets a new version with MCP `playbook_update` or `apb
+update <id> <file>`, in the store its `scope` names: the project's by
+default, the global store's with `scope: "global"` (`--scope global`). A
+global playbook is updated where it lives, with the global launch floor
+and the rules of a global playbook (V14); `apb make-global` stays the way
+a project playbook becomes global and still refuses an id the global store
+holds. A playbook that ships with apb (id `apb-...`) is not updated: save a
+copy under your own id instead.
+
+An update keeps the base version's scripts unless it changes them:
+
+- `playbook_update` takes `scripts`, files written over the base's scripts
+  (`{ path, content, executable }`, `content` the file's text, a path
+  relative to the version's `scripts/`: the entry `check.sh` is the file a
+  node runs as `scripts/check.sh`), and `remove_scripts`, paths of the
+  base's scripts to delete; every other script of the base, a binary one
+  included, is carried as it is. Read the scripts first with `playbook_get`
+  `detail: full`.
+- `apb update --scripts-dir <dir>` gives the whole new tree instead: the
+  regular files under the directory, an empty directory removing every
+  script.
+
+Every path rule and limit of an import is checked before anything is
+written. A resulting tree equal to the base's is an ordinary save; an empty
+one is a save without scripts, approved like any save. A changed tree is
+written by the import path, from a bundle apb assembles from the update:
+the version records that bundle's import (`imported.update` names the
+channel the update came through, `mcp`, `terminal` or `cli_unattended`, and
+the version it was written on; a channel, not a person, so it carries no
+trust meaning), and it runs only after an
+approval of its exact digest, whoever made the update, under the rule of an
+imported version above: a person's, unless the machine lets agents approve
+scripts. The reply of `playbook_update` then carries `approval:
+digest_required`, the `digest`, the `scripts`, the person's `command` and
+an `instruction`: an agent shows the scripts and the command to the
+person, and approves with `playbook_approve` (`id`, `version`, `scope`,
+`digest`) only where the instruction says the machine allows it, after the
+person agreed. `apb update` prints the scripts and the one command a person
+runs at an interactive terminal after reviewing them:
+
+```sh
+apb trust approve <id> --scope global --version <version> --digest <digest>
+```
+
+(without `--scope global` for a project playbook). Until that approval
+every start, trial and child of the version is refused
+`imported_scripts_require_approval`, and a YAML-only update on top of it
+keeps the record. While a global update waits, the catalog prefers an
+active, approved project copy of the same id. A global update is undone by
+pointing `current` back: `apb version use <id> <version> --scope global`.
+The dashboard's page of a global playbook lists its versions with their
+origin and the approval each waits for.
+
+An update writes on the `current` it read. When another write moved
+`current` in between, the update keeps its version, not current and not
+approved, and answers a conflict naming it (`error: conflict` with
+`version` over MCP; `apb update` prints it and exits 2): read the
+playbook again and update on the new `current`. `apb update` and `apb
+trust approve` are refused inside a run step.
 
 ## Making a playbook global
 

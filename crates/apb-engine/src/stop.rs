@@ -357,6 +357,33 @@ const WATCH_INTERVAL: Duration = Duration::from_millis(200);
 /// a full interval for the watcher to notice it should stop.
 const WATCH_SLICE: Duration = Duration::from_millis(25);
 
+/// Sleeps `d` in [`WATCH_SLICE`]s: `false` as soon as `stop` is set.
+fn nap(stop: &AtomicBool, d: Duration) -> bool {
+    let mut slept = Duration::ZERO;
+    while slept < d {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        std::thread::sleep(WATCH_SLICE);
+        slept += WATCH_SLICE;
+    }
+    true
+}
+
+/// How long a test holds a watcher's first poll back, so a stop reaches the
+/// drive only through its own reads in that time
+/// (`APB_TEST_STOP_WATCH_DELAY_MS`). Zero outside test builds.
+fn first_poll_held_back() -> Duration {
+    #[cfg(any(test, feature = "testing"))]
+    {
+        crate::env_duration::millis("APB_TEST_STOP_WATCH_DELAY_MS").unwrap_or_default()
+    }
+    #[cfg(not(any(test, feature = "testing")))]
+    {
+        Duration::ZERO
+    }
+}
+
 /// Flags that must all latch the moment the run-level stop fires.
 ///
 /// A batch member polls ONE flag, the batch-local `cancel` its siblings share,
@@ -538,11 +565,15 @@ impl StopWatcher {
         let polls = Arc::new(std::sync::atomic::AtomicU64::new(0));
         #[cfg(test)]
         let polls_c = Arc::clone(&polls);
+        let held_back = first_poll_held_back();
         let handle = std::thread::spawn(move || {
             // Keeps `cancel` registered with the fanout for the life of the
             // watcher thread; the drop that would unregister it never runs
             // until the thread itself exits.
             let _cancel_guard = _cancel_guard;
+            if !nap(&stop_c, held_back) {
+                return;
+            }
             loop {
                 if stop_c.load(Ordering::Relaxed) {
                     return;
@@ -595,13 +626,8 @@ impl StopWatcher {
                 }
                 #[cfg(test)]
                 polls_c.fetch_add(1, Ordering::SeqCst);
-                let mut slept = Duration::ZERO;
-                while slept < WATCH_INTERVAL {
-                    if stop_c.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    std::thread::sleep(WATCH_SLICE);
-                    slept += WATCH_SLICE;
+                if !nap(&stop_c, WATCH_INTERVAL) {
+                    return;
                 }
             }
         });

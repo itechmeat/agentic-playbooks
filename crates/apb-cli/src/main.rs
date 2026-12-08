@@ -80,6 +80,7 @@ mod tasks;
 mod trash;
 mod trigger;
 mod trust;
+mod update;
 mod util;
 mod version;
 
@@ -268,10 +269,43 @@ enum Command {
     /// List, show and install the example playbooks apb ships, as drafts
     Templates(TemplatesArgs),
     /// List playbooks and versions
-    List,
+    List {
+        /// Definition scope: project (default) or global; global needs no
+        /// project
+        #[arg(long, value_name = "SCOPE", default_value = "project")]
+        scope: String,
+    },
     /// Validate playbooks, the profiles and scripts they reference, profile
     /// models, requires and connectors
-    Validate { name: Option<String> },
+    Validate {
+        name: Option<String>,
+        /// Definition scope: project (default) or global; a global playbook
+        /// is validated with the rules of a global one
+        #[arg(long, value_name = "SCOPE", default_value = "project")]
+        scope: String,
+    },
+    /// Update an existing playbook: FILE becomes its new minor version, made
+    /// current. The base version's scripts are kept unless --scripts-dir
+    /// gives the whole new tree (an empty directory removes them). Changed
+    /// scripts wait for an approval of their digest: the output names the
+    /// `apb trust approve` command. When `current` moved while the update
+    /// was written, its version is kept, not current, and the output names
+    /// it. Refused inside a run step. Exit codes: 0 written or unchanged, 2
+    /// refused, conflict or error
+    Update {
+        id: String,
+        file: PathBuf,
+        /// Definition scope: project (default) or global
+        #[arg(long, value_name = "SCOPE", default_value = "project")]
+        scope: String,
+        /// The new version's scripts: the regular files under DIR, each
+        /// path relative to the version's scripts/
+        #[arg(long, value_name = "DIR")]
+        scripts_dir: Option<PathBuf>,
+        /// Machine-readable output: the answer of MCP playbook_update
+        #[arg(long)]
+        json: bool,
+    },
     /// Diagnose environment (agents, executors, profiles, runners, playbooks),
     /// or one run's health with --run
     Doctor {
@@ -307,6 +341,9 @@ enum Command {
         /// Output file; stdout if omitted
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Definition scope: project (default) or global
+        #[arg(long, value_name = "SCOPE", default_value = "project")]
+        scope: String,
     },
     /// Import a playbook bundle file into this project. Always prints a
     /// preview first (definition diff, scripts added, removed or changed,
@@ -1166,8 +1203,24 @@ fn main() -> ExitCode {
         ),
         Some(Command::Setup { action }) => setup::setup_cmd(&root, action),
         Some(Command::Hook { .. }) => unreachable!("a hook returns before the workspace setup"),
-        Some(Command::List) => run_list(&root),
-        Some(Command::Validate { name }) => run_validate(&root, name),
+        Some(Command::List { scope }) => run_list(&root, &scope),
+        Some(Command::Validate { name, scope }) => run_validate(&root, name, &scope),
+        Some(Command::Update {
+            id,
+            file,
+            scope,
+            scripts_dir,
+            json,
+        }) => update::update_cmd(
+            &root,
+            &update::UpdateArgs {
+                id,
+                file,
+                scope,
+                scripts_dir,
+                json,
+            },
+        ),
         Some(Command::Doctor {
             run,
             agents,
@@ -1184,9 +1237,12 @@ fn main() -> ExitCode {
                 json,
             },
         ),
-        Some(Command::Export { name, version, out }) => {
-            export_cmd(&root, &name, version.as_deref(), out.as_deref())
-        }
+        Some(Command::Export {
+            name,
+            version,
+            out,
+            scope,
+        }) => export_cmd(&root, &name, version.as_deref(), out.as_deref(), &scope),
         Some(Command::Import {
             file,
             no_current,

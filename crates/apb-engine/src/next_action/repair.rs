@@ -1,5 +1,6 @@
-//! The repair actions of a run that ended `failed` (spec failure-gate D6):
-//! patch the playbook (a project run that did not read external data, see
+//! The repair actions of a run that ended `failed` (spec failure-gate D6,
+//! playbook-scope D5): patch the playbook where it lives (a project or a
+//! global run that did not read external data, see
 //! [`RepairView::patchable`]), start it again as a new run linked to this
 //! one, and re-run the failed node in the run's own definition. Built from
 //! the run's repair object ([`crate::run_view::RepairView`]).
@@ -7,6 +8,9 @@
 use super::args::{given, optional, supplied};
 use super::types::{ActionCode, ActionTarget, NextAction, Principal};
 use crate::run_view::RepairView;
+
+/// The hint of `patch_playbook`'s optional `scripts`.
+const SCRIPTS_HINT: &str = "the scripts to write over the version's scripts, each path relative to scripts/, when the cause is in a script; remove_scripts deletes one";
 
 /// The hint of `rerun_from_run`'s `params`.
 const PARAMS_HINT: &str = "the params of this run are in repair.params; give the redacted ones again; a param left out takes its remembered value or default, and a required one without either is refused param_needs_value";
@@ -42,22 +46,25 @@ pub(super) fn actions(run_id: &str, repair: &RepairView) -> Vec<NextAction> {
     };
     let host_or_person = || vec![Principal::Person, Principal::Host];
     let id = repair.playbook_id.as_str();
+    let scope = repair.scope.as_str();
     let mut out = Vec::new();
     if repair.patchable {
         out.push(action(
             ActionCode::PatchPlaybook,
             vec![
                 given("id", id),
+                given("scope", scope),
                 supplied(
                     "yaml",
                     &format!(
-                        "the corrected definition: read the current one with playbook_get detail full, change {what}"
+                        "the corrected definition: read the current one, its scripts included, with playbook_get detail full and scope {scope}, change {what}"
                     ),
                 ),
+                optional("scripts", SCRIPTS_HINT),
             ],
             host_or_person(),
             format!(
-                "patch the playbook `{id}`: read it with playbook_get, change {what}, write a new version with playbook_update"
+                "patch the {scope} playbook `{id}`: read it with playbook_get, change {what}, write a new version with playbook_update, both with scope {scope}"
             ),
         ));
     }

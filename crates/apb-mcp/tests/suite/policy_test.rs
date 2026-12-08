@@ -253,7 +253,15 @@ fn approval_does_not_cover_other_or_changed_scripts() {
     let b = tempfile::tempdir().unwrap();
     seed_scripted(a.path(), "echo reviewed\n");
     seed_scripted(b.path(), "echo never-reviewed\n");
-    apb_mcp::tools::playbook_approve(a.path(), "s", None, "project", None).unwrap();
+    apb_mcp::tools::playbook_approve(
+        a.path(),
+        "s",
+        None,
+        "project",
+        None,
+        &apb_core::step_env::StepCaller::default(),
+    )
+    .unwrap();
     assert!(
         check_run(
             a.path(),
@@ -355,7 +363,7 @@ fn imported_scripts_need_an_approval_by_digest_even_with_acknowledge() {
     let digest = refusal["digest"].as_str().unwrap().to_string();
 
     let def_parent = a.path().join(".apb");
-    let kind = OriginKind::LocallyApproved;
+    let kind = apb_core::versioning::approval::Approver::Person;
     assert!(matches!(
         approve_version(&def_parent, "s", None, Some("sha256:0"), kind),
         Err(ApproveError::DigestMismatch { .. })
@@ -391,17 +399,47 @@ fn imported_scripts_need_an_approval_by_digest_even_with_acknowledge() {
     assert_eq!(refusal["policy"], "imported_scripts_require_approval");
 }
 
-/// `playbook_approve` on a version imported with scripts: without a digest
-/// it answers `digest_required` with the digest and the scripts and changes
+/// `playbook_approve` on a version imported with scripts: by default an
+/// agent is refused `script_approval_needs_a_person` and nothing changes.
+/// Where the machine lets agents approve scripts, without a digest it
+/// answers `digest_required` with the digest and the scripts and changes
 /// nothing; a wrong digest is `digest_mismatch`; the right one approves it.
 #[test]
 fn playbook_approve_needs_the_digest_of_imported_scripts() {
     use apb_mcp::tools::playbook_approve;
-    let _cfg = crate::common::config_sandbox();
+    let _cfg = crate::common::default_config_sandbox();
     let a = tempfile::tempdir().unwrap();
     import_scripted(a.path(), "echo imported\n");
 
-    let asked = playbook_approve(a.path(), "s", None, "project", None).unwrap();
+    let refused = playbook_approve(
+        a.path(),
+        "s",
+        None,
+        "project",
+        None,
+        &apb_core::step_env::StepCaller::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        refused["error"], "script_approval_needs_a_person",
+        "{refused}"
+    );
+    assert_eq!(refused["scripts"][0]["path"], "lint.sh");
+    std::fs::write(
+        apb_core::policy_file::machine_path().unwrap(),
+        "trust:\n  agent_script_approval: allow\n",
+    )
+    .unwrap();
+
+    let asked = playbook_approve(
+        a.path(),
+        "s",
+        None,
+        "project",
+        None,
+        &apb_core::step_env::StepCaller::default(),
+    )
+    .unwrap();
     assert_eq!(asked["error"], "digest_required", "{asked}");
     assert_eq!(asked["scripts"][0]["path"], "lint.sh");
     let digest = asked["digest"].as_str().unwrap().to_string();
@@ -417,11 +455,27 @@ fn playbook_approve_needs_the_digest_of_imported_scripts() {
         "imported_scripts_require_approval"
     );
 
-    let wrong = playbook_approve(a.path(), "s", None, "project", Some("sha256:0")).unwrap();
+    let wrong = playbook_approve(
+        a.path(),
+        "s",
+        None,
+        "project",
+        Some("sha256:0"),
+        &apb_core::step_env::StepCaller::default(),
+    )
+    .unwrap();
     assert_eq!(wrong["error"], "digest_mismatch", "{wrong}");
     assert_eq!(wrong["actual"], digest.as_str());
 
-    let ok = playbook_approve(a.path(), "s", None, "project", Some(&digest)).unwrap();
+    let ok = playbook_approve(
+        a.path(),
+        "s",
+        None,
+        "project",
+        Some(&digest),
+        &apb_core::step_env::StepCaller::default(),
+    )
+    .unwrap();
     assert_eq!(ok["trusted"], true, "{ok}");
     assert_eq!(ok["digest"], digest.as_str());
     assert!(

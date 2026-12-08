@@ -159,7 +159,7 @@ fn apb_runs_prints_the_repair_commands() {
         "{stdout}"
     );
     assert!(
-        stdout.contains("(MCP playbook_update, or the dashboard's editor)"),
+        stdout.contains("$ apb update --scope=project gate '<file>'"),
         "{stdout}"
     );
 }

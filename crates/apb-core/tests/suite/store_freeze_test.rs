@@ -136,6 +136,7 @@ const EXPECTATIONS: &[(&str, StoreExpectation)] = &[
     ("launch-floors", expect_floors as StoreExpectation),
     ("diagram", expect_diagrams as StoreExpectation),
     ("current", expect_current_pointers as StoreExpectation),
+    ("scripts", expect_scripts as StoreExpectation),
 ];
 
 fn kind_of(path: &str) -> Option<&'static str> {
@@ -157,6 +158,8 @@ fn kind_of(path: &str) -> Option<&'static str> {
         Some("diagram")
     } else if path.ends_with("/current") {
         Some("current")
+    } else if path.contains("/scripts/") {
+        Some("scripts")
     } else {
         None
     }
@@ -295,6 +298,51 @@ fn expect_sidecars(env: &StoreEnv) {
     assert!(
         imported.imported.is_some(),
         "the import provenance is frozen"
+    );
+    // The version a playbook update wrote with a changed script: the
+    // import record of the bundle it assembled, naming who made it.
+    let updated = apb_core::versioning::read_provenance(&env.root, "imported", "1.1.0")
+        .expect("the sidecar reads")
+        .expect("the update sidecar is there");
+    assert_eq!(updated.created_by, "import", "the update sidecar");
+    let record = updated.imported.expect("the update's import record");
+    let update = record.update.expect("the update origin is frozen");
+    assert_eq!(update.by, "mcp", "the channel of the update");
+    assert_eq!(
+        update.base_version, "1.0.0",
+        "the version it was written on"
+    );
+    assert_eq!(
+        record.digest,
+        updated_digest(env),
+        "the record names the version's definition digest"
+    );
+}
+
+/// The trust digest of `imported` 1.1.0 as it is placed.
+fn updated_digest(env: &StoreEnv) -> String {
+    let vdir = playbook_dir(env, "imported").join("1.1.0");
+    let yaml = std::fs::read_to_string(vdir.join("playbook.yaml")).expect("the 1.1.0 yaml reads");
+    apb_core::scope::definition_digest(&yaml, &vdir).expect("the digest")
+}
+
+/// The script an update wrote reads as frozen, and its version waits for
+/// an approval of its exact digest.
+fn expect_scripts(env: &StoreEnv) {
+    let dir = playbook_dir(env, "imported");
+    let text = std::fs::read_to_string(dir.join("1.1.0/scripts/check.sh"))
+        .expect("the update's script reads");
+    assert_eq!(text.trim(), "exit 0", "the script reads as frozen");
+    let pending = apb_core::versioning::approval::pending_import(
+        &dir,
+        "1.1.0",
+        &updated_digest(env),
+        &apb_core::trust::TrustStore::load(),
+    )
+    .expect("the update waits for its approval");
+    assert!(
+        pending.iter().any(|s| s.path == "check.sh"),
+        "the approval lists the script"
     );
 }
 
@@ -462,8 +510,9 @@ const FREEZE_MS: u64 = 1_790_000_000_000;
 /// `change_id` (random) becomes its line number in 32 hex digits, its
 /// `at_ms` (the clock) `FREEZE_MS` plus a second per line, and its `prev`
 /// the digest of the normalized line before it, the same rule
-/// `versioning::current` chains by. `trust.json`: every `approved_at_ms`
-/// becomes `FREEZE_MS`. No production seam fixes them, so the writer
+/// `versioning::current` chains by. A version sidecar: its import
+/// record's `imported_at_ms` becomes `FREEZE_MS`. `trust.json`: every
+/// `approved_at_ms` becomes `FREEZE_MS`. No production seam fixes them, so the writer
 /// rewrites them and `no_store_file_holds_machine_state` requires every
 /// frozen file to read back unchanged through this function. Every other
 /// byte stays as the production writer wrote it.
@@ -494,6 +543,11 @@ fn normalize_machine_state(path: &str, text: &str) -> String {
             last = Some(line);
         }
         out
+    } else if path.contains("/meta/") && path.ends_with(".yaml") {
+        regex::Regex::new(r"(?m)^(\s*)imported_at_ms: \d+$")
+            .expect("compiles")
+            .replace_all(text, format!("${{1}}imported_at_ms: {FREEZE_MS}"))
+            .into_owned()
     } else if path == "trust.json" {
         regex::Regex::new(r#""approved_at_ms": \d+"#)
             .expect("compiles")
@@ -684,12 +738,38 @@ fn write_freeze() {
                 imported_at_ms: 1_790_000_000_000,
                 scripts: Vec::new(),
                 digest: String::new(),
+                update: None,
             }),
             shipped_version: None,
             external_data_run: None,
         },
     )
     .expect("the import sidecar");
+    // The version a playbook update writes when it changes the scripts,
+    // through the update's own writer (the bundle it assembles, recorded
+    // by the import path); `current` is moved back to 1.0.0 after it, so
+    // the store keeps naming the imported version.
+    apb_core::bundle::update_with_scripts(
+        &apb_core::versioning::PlaybookStore::project(&root),
+        "imported",
+        &playbook_yaml("imported", "Imported").replace("{V}", "1.0.0"),
+        "1.0.0",
+        vec![apb_core::bundle::BundleScript::from_text(
+            "check.sh", "exit 0\n", false,
+        )],
+        apb_core::versioning::UpdateVia::Mcp,
+    )
+    .expect("the update with a script");
+    apb_core::versioning::current::move_current(
+        &root.join(".apb/playbooks/imported"),
+        &apb_core::versioning::current::MoveCurrent::new(
+            "1.0.0",
+            apb_core::versioning::current::MovedBy::Person {
+                surface: apb_core::versioning::current::Surface::Cli,
+            },
+        ),
+    )
+    .expect("the imported version is current again");
 
     // 3. `current` moved twice: once by a person with a reason (to
     //    1.0.0's successor view), once superseding the candidate.

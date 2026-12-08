@@ -4000,7 +4000,7 @@ fn drive_inner(
         // returns Aborted. Without this hop that status would first be routed
         // through the pause/wake/failure handling below and the run would
         // finalize as Paused or Failed instead of Aborted.
-        if run_cancel.load(Ordering::SeqCst) && !cancel_short_circuited {
+        if !cancel_short_circuited && stop_landed(run_dir, control_cursor, &halt, &run_cancel)? {
             cancel_short_circuited = true;
             continue;
         }
@@ -4228,6 +4228,72 @@ fn drive_inner(
     }
 }
 
+/// Whether a stop landed while a node was in flight: the watcher's `cancel`
+/// flag, or an `Abort` the watcher has not polled yet. The watcher reads the
+/// queue once every `WATCH_INTERVAL`, and a sub-playbook node ends sooner
+/// than that: the stop reaches its child through the child's own watcher,
+/// and the child's drive returns aborted to this one while this run's
+/// watcher still sleeps. The queue is read too then, past the drive's own
+/// `cursor` (one source of truth: an `Abort` the drive already applied is
+/// no stop), through [`control_after_whole_lines`], and both flags are
+/// latched here as the watcher would have them: `halt` first, then
+/// `run_cancel`, the order every reader relies on. Only an Abort is a stop
+/// here: a pause mid-node leaves the node's status to the routing below. A
+/// queue that does not read propagates its error, as any control read of
+/// the drive does.
+fn stop_landed(
+    run_dir: &Path,
+    cursor: Option<u64>,
+    halt: &AtomicBool,
+    run_cancel: &AtomicBool,
+) -> Result<bool, EngineError> {
+    if run_cancel.load(Ordering::SeqCst) {
+        return Ok(true);
+    }
+    let abort_pending = control_after_whole_lines(run_dir, cursor)?
+        .iter()
+        .any(|e| matches!(e.cmd, Control::Abort { .. }));
+    if abort_pending {
+        halt.store(true, Ordering::SeqCst);
+        run_cancel.store(true, Ordering::SeqCst);
+    }
+    Ok(abort_pending)
+}
+
+/// The control entries past `cursor`, read for [`stop_landed`] alone. A
+/// poster writes a whole line in one write, so a last line without its
+/// newline is one being appended right now: the read stops there, and the
+/// top-of-loop scan reads it whole. A line that ends with its newline and
+/// does not parse fails as in [`read_control_after`], which every writer
+/// and every other reader keeps using unchanged.
+fn control_after_whole_lines(
+    run_dir: &Path,
+    cursor: Option<u64>,
+) -> Result<Vec<crate::control::ControlEntry>, EngineError> {
+    use std::io::BufRead;
+    let path = run_dir.join("control.jsonl");
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let mut reader = std::io::BufReader::new(std::fs::File::open(&path)?);
+    let mut out = Vec::new();
+    let mut raw = String::new();
+    loop {
+        raw.clear();
+        if reader.read_line(&mut raw)? == 0 || !raw.ends_with('\n') {
+            return Ok(out);
+        }
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let entry: crate::control::ControlEntry =
+            serde_json::from_str(&raw).map_err(|e| EngineError::Yaml(e.to_string()))?;
+        if cursor.is_none_or(|c| entry.seq > c) {
+            out.push(entry);
+        }
+    }
+}
+
 /// Whether `node`, as `current`, parks the sequential arm until a person or
 /// a signal moves it: a review, a publish consent, a wait, or an
 /// interactive node with a question out.
@@ -4363,5 +4429,157 @@ mod interaction_tests {
             resume_decision(Interaction::Reprompt, "agy", "ask", Some(&s), Some(&f)),
             ResumeChoice::Reprompt { reason: None }
         ));
+    }
+}
+
+#[cfg(test)]
+mod stop_landed_tests {
+    use super::*;
+
+    fn abort(reason: &str) -> Control {
+        Control::Abort {
+            reason: reason.into(),
+            by: None,
+            graceful: true,
+        }
+    }
+
+    fn landed(run_dir: &Path, cursor: Option<u64>) -> (bool, bool, bool) {
+        let halt = AtomicBool::new(false);
+        let run_cancel = AtomicBool::new(false);
+        (
+            stop_landed(run_dir, cursor, &halt, &run_cancel).unwrap(),
+            halt.load(Ordering::SeqCst),
+            run_cancel.load(Ordering::SeqCst),
+        )
+    }
+
+    fn run_dir(dir: &tempfile::TempDir, name: &str) -> PathBuf {
+        let run_dir = dir.path().join(name);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        run_dir
+    }
+
+    /// A stop that reached a child first, before this run's watcher polled
+    /// the queue: the flags are unset, the queue holds an unapplied `Abort`,
+    /// and the short-circuit must see the stop and latch both flags for the
+    /// sites that read them, `halt` as the watcher sets it before `run_cancel`.
+    #[test]
+    fn an_unapplied_abort_is_a_landed_stop_before_the_watcher_polls() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = run_dir(&dir, "r");
+        assert_eq!(
+            landed(&run_dir, None),
+            (false, false, false),
+            "no queue, no stop"
+        );
+
+        crate::control::post_control(&run_dir, abort("deadline")).unwrap();
+        assert_eq!(
+            landed(&run_dir, None),
+            (true, true, true),
+            "the queue's Abort is a landed stop, both flags latched"
+        );
+    }
+
+    /// Only an `Abort` past the drive's cursor is a stop: other entries and
+    /// an `Abort` the drive already applied are not, and the flags stay as
+    /// they were. The cursor is the one in memory: a cursor file that says
+    /// something else is not consulted. A flag the watcher set is a landed
+    /// stop whatever the queue holds.
+    #[test]
+    fn nothing_but_a_pending_abort_lands_a_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = run_dir(&dir, "r");
+        let progress = || Control::Progress {
+            done: 1,
+            total: 1,
+            label: None,
+            node: None,
+        };
+        crate::control::post_control(&run_dir, progress()).unwrap();
+        let pause = Control::Pause(crate::pause::PauseRequest {
+            reason: Some("looking".into()),
+            by: Some(crate::pause::kind::PauseBy::Operator),
+            ..crate::pause::PauseRequest::default()
+        });
+        crate::control::post_control(&run_dir, pause).unwrap();
+        assert_eq!(
+            landed(&run_dir, None),
+            (false, false, false),
+            "a pause is no stop"
+        );
+
+        let seq = crate::control::post_control(&run_dir, abort("stop")).unwrap();
+        assert_eq!(
+            landed(&run_dir, Some(seq)),
+            (false, false, false),
+            "an applied Abort"
+        );
+        assert_eq!(
+            landed(&run_dir, Some(seq - 1)),
+            (true, true, true),
+            "the drive's cursor alone decides what is applied"
+        );
+
+        let halt = AtomicBool::new(false);
+        let run_cancel = AtomicBool::new(true);
+        let empty = run_dir.join("none");
+        assert!(
+            stop_landed(&empty, None, &halt, &run_cancel).unwrap(),
+            "the watcher's own flag"
+        );
+    }
+
+    /// The read of `stop_landed` alone stops at a last line that has no
+    /// newline yet: a complete `Abort` before it is a landed stop, and a
+    /// tail alone is no stop. A line that ends with its newline and does not
+    /// parse is an error, flags untouched. The shared `read_control_after`
+    /// is untouched: it still fails on the same unterminated tail.
+    #[test]
+    fn a_tail_being_appended_hides_no_complete_abort() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = run_dir(&dir, "r");
+        let path = run_dir.join("control.jsonl");
+        let tail = "{\"seq\":1,\"cmd\":\"abort\",\"reason\":\"stop\"";
+
+        std::fs::write(&path, tail).unwrap();
+        assert_eq!(
+            landed(&run_dir, None),
+            (false, false, false),
+            "a tail alone"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        crate::control::post_control(&run_dir, abort("stop")).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        write!(f, "{tail}").unwrap();
+        drop(f);
+        assert_eq!(
+            landed(&run_dir, None),
+            (true, true, true),
+            "the complete Abort before the tail"
+        );
+        assert!(
+            read_control_after(&run_dir, None).is_err(),
+            "the shared reader still fails on the tail"
+        );
+
+        std::fs::write(
+            &path,
+            "{torn\n{\"seq\":0,\"cmd\":\"abort\",\"reason\":\"stop\"}\n",
+        )
+        .unwrap();
+        let halt = AtomicBool::new(false);
+        let run_cancel = AtomicBool::new(false);
+        assert!(
+            stop_landed(&run_dir, None, &halt, &run_cancel).is_err(),
+            "a malformed line that ends with its newline"
+        );
+        assert!(!halt.load(Ordering::SeqCst) && !run_cancel.load(Ordering::SeqCst));
     }
 }

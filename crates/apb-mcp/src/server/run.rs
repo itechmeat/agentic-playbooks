@@ -453,12 +453,7 @@ impl WfMcp {
         let origin = match scope.as_deref() {
             None | Some("project") => apb_core::scope::Origin::Project { workspace_id: None },
             Some("global") => apb_core::scope::Origin::Global,
-            Some(other) => {
-                return to_call_tool_result(Ok(json!({
-                    "error": "unknown_scope",
-                    "detail": format!("scope must be \"project\" or \"global\", got `{other}`"),
-                })));
-            }
+            Some(other) => return to_call_tool_result(Ok(crate::tools::unknown_scope(other))),
         };
         // The start key: the request captured from the tool arguments as
         // passed (the version as asked, never the candidate the gate

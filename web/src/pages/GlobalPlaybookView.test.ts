@@ -9,6 +9,7 @@ const api = vi.hoisted(() => ({
   fetchProjects: vi.fn(() => Promise.resolve([])),
   fetchPlaybook: vi.fn(() => Promise.resolve(detail())),
   fetchFit: vi.fn(() => Promise.resolve({})),
+  fetchVersions: vi.fn(() => Promise.resolve([] as unknown[])),
 }))
 vi.mock('../lib/api', () => api)
 
@@ -76,6 +77,37 @@ describe('GlobalPlaybookView', () => {
     await mountPage()
     expect(api.fetchFit).toHaveBeenCalledWith('inbox-triage', 'w1', 'global')
     expect(api.fetchFit).not.toHaveBeenCalledWith('inbox-triage', 'w1')
+  })
+
+  it('lists the global versions with their origin and the approval they wait for', async () => {
+    api.fetchVersions.mockResolvedValue([
+      { version: '1.0.0', is_current: true, provenance: { created_by: 'user' } },
+      {
+        version: '1.1.0',
+        is_current: false,
+        awaiting_approval: true,
+        provenance: {
+          created_by: 'import',
+          imported: {
+            bundle_digest: 'sha256:00',
+            source_id: 'inbox-triage',
+            source_version: '',
+            imported_at_ms: 0,
+            digest: 'sha256:11',
+            update: { by: 'mcp', base_version: '1.0.0' },
+          },
+        },
+      },
+    ] as never)
+    await mountPage()
+    expect(api.fetchVersions).toHaveBeenCalledWith('inbox-triage', '', 'global')
+    const section = document.body.querySelector('[data-testid="global-versions"]')!
+    const text = section.textContent ?? ''
+    expect(text.indexOf('1.1.0')).toBeLessThan(text.indexOf('1.0.0'))
+    expect(text).toContain('scripts from an update through MCP playbook_update')
+    const badge = section.querySelector('[data-testid="version-awaiting-approval"]')!
+    expect(badge.getAttribute('title')).toContain('apb trust approve inbox-triage --scope global --version 1.1.0')
+    expect(section.querySelectorAll('button').length).toBe(0)
   })
 
   it('without a project it shows the note and no fit', async () => {

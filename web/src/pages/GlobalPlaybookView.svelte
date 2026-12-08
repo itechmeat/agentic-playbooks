@@ -1,10 +1,12 @@
 <script lang="ts">
-  // The read-only page of a global playbook: what it is, whether it fits a
-  // chosen project, and the commands that run it. Everything that acts on a
-  // playbook of a project (run, edit, versions, memory, scenarios,
-  // statistics) stays on the CLI, so none of it is reachable from here.
-  import { fetchFit, fetchPlaybook, fetchProjects } from '../lib/api'
-  import type { PlaybookDetail, Project } from '../lib/types'
+  // The read-only page of a global playbook: what it is, its versions,
+  // whether it fits a chosen project, and the commands that run it.
+  // Everything that acts on a playbook (run, edit, switching versions,
+  // approving, memory, scenarios, statistics) stays on the CLI, so none of
+  // it is reachable from here.
+  import { fetchFit, fetchPlaybook, fetchProjects, fetchVersions } from '../lib/api'
+  import type { PlaybookDetail, Project, VersionInfo } from '../lib/types'
+  import { approvalBadge, approvalHint, provenanceLabel } from '../lib/versioninfo'
   import type { FitReport } from '../lib/api.gen'
   import Topbar from '$lib/components/Topbar.svelte'
   import PageScroll from '$lib/components/PageScroll.svelte'
@@ -22,6 +24,10 @@
   let failed = $state(false)
   let projects = $state<Project[]>([])
   let workspace = $state('')
+  let versions = $state<VersionInfo[]>([])
+  let versionsFailed = $state(false)
+  // Newest first, as the project page lists them.
+  const versionsDesc = $derived([...versions].reverse())
   let fit = $state<FitReport | null>(null)
   let fitLoading = $state(false)
   let fitError = $state<string | null>(null)
@@ -37,6 +43,8 @@
     const current = id
     detail = null
     failed = false
+    versions = []
+    versionsFailed = false
     fetchProjects()
       .then((ps) => {
         if (!alive) return
@@ -50,6 +58,13 @@
       })
       .catch(() => {
         if (alive) failed = true
+      })
+    fetchVersions(current, '', 'global')
+      .then((vs) => {
+        if (alive) versions = vs
+      })
+      .catch(() => {
+        if (alive) versionsFailed = true
       })
     return () => {
       alive = false
@@ -115,6 +130,35 @@
           />
         </section>
       {/if}
+
+      <section class="section" data-testid="global-versions">
+        <h2 class="h2">Versions</h2>
+        {#if versionsFailed}
+          <p class="note">The versions could not be loaded.</p>
+        {:else if versions.length === 0}
+          <p class="note">no versions</p>
+        {:else}
+          <ul class="versions">
+            {#each versionsDesc as v (v.version)}
+              <li class="version">
+                <span class="vline">
+                  <span class="mono" class:cur={v.is_current}>{v.version}</span>
+                  {#if v.is_current}<span class="tag">current</span>{/if}
+                  {#if approvalBadge(v)}
+                    <span class="tag" title={approvalHint(id, v.version, 'global')} data-testid="version-awaiting-approval">
+                      {approvalBadge(v)}
+                    </span>
+                  {/if}
+                </span>
+                <span class="note">{provenanceLabel(v)}</span>
+              </li>
+            {/each}
+          </ul>
+          <p class="note">
+            Switch the current version with <code class="mono">apb version use {id} &lt;version&gt; --scope global</code>.
+          </p>
+        {/if}
+      </section>
 
       <section class="section">
         <h2 class="h2">Run it</h2>
@@ -228,6 +272,31 @@
     background: var(--card);
     border: 1px solid var(--border);
     padding: 0.25rem 0.4rem;
+  }
+  .versions {
+    display: flex;
+    flex-direction: column;
+    max-height: 20rem;
+    overflow: auto;
+  }
+  .version {
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+    padding: 0.4rem 0;
+  }
+  .version:last-child {
+    border-bottom: 0;
+  }
+  .vline {
+    align-items: center;
+    display: flex;
+    gap: 0.4rem;
+    font-size: 0.85rem;
+  }
+  .cur {
+    font-weight: 600;
   }
   .yaml {
     background: var(--card);

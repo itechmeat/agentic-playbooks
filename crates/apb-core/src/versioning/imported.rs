@@ -50,11 +50,58 @@ impl ScriptEntry {
     }
 }
 
+/// The channel a playbook update came through, as its record names it.
+/// A channel, not a person: an agent can type at a terminal too, so the
+/// name carries no trust meaning and nothing decides by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateVia {
+    /// `apb update` at an interactive terminal outside a run step.
+    Terminal,
+    /// `apb update` without an interactive terminal.
+    CliUnattended,
+    /// MCP `playbook_update`.
+    Mcp,
+}
+
+impl UpdateVia {
+    /// The name the record keeps: `terminal`, `cli_unattended` or `mcp`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UpdateVia::Terminal => "terminal",
+            UpdateVia::CliUnattended => "cli_unattended",
+            UpdateVia::Mcp => "mcp",
+        }
+    }
+
+    /// The launch floor channel of the write: a terminal's raises the
+    /// floor like a person's command, every other one may not loosen it.
+    pub fn save_channel(self) -> crate::launch::floor::SaveChannel {
+        match self {
+            UpdateVia::Terminal => crate::launch::floor::SaveChannel::Person,
+            UpdateVia::CliUnattended | UpdateVia::Mcp => crate::launch::floor::SaveChannel::Agent,
+        }
+    }
+}
+
+/// The channel and the base of a playbook update that changed its scripts
+/// (see [`ImportProvenance::update`]).
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateOrigin {
+    /// The channel the update came through ([`UpdateVia::as_str`]):
+    /// `terminal`, `cli_unattended` or `mcp`. Shown, never decided by.
+    pub by: String,
+    /// The version number `current` named when the update read it: the
+    /// version the write is pinned to, whatever `current` names meanwhile.
+    pub base_version: String,
+}
+
 /// The provenance of a version written by an import.
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportProvenance {
-    /// `sha256:<hex>` of the bundle file as read.
+    /// `sha256:<hex>` of the bundle as read: the file's bytes, or the
+    /// canonical JSON of a bundle read from no file.
     pub bundle_digest: String,
     /// The base name of the bundle file, sanitized, when it was a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,6 +125,13 @@ pub struct ImportProvenance {
     /// of the import must name.
     #[serde(default)]
     pub digest: String,
+    /// Set only for the bundle a playbook update assembled from its changed
+    /// scripts ([`crate::bundle::update_with_scripts`]): the channel of the
+    /// update and the version it was written on. Absent for `apb import`. Nothing
+    /// reads it to decide: the approval rule reads `scripts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub update: Option<UpdateOrigin>,
 }
 
 /// The base name of `name` (the last `/` or `\` segment), with hidden

@@ -51,7 +51,9 @@ pub struct VersionProvenance {
     #[cfg_attr(feature = "ts", ts(optional))]
     pub trial: Option<TrialRecord>,
     // --- end forward patches ---
-    /// Where an imported version came from (`created_by: import`).
+    /// Where an imported version came from (`created_by: import`): a bundle
+    /// file `apb import` read, or the bundle a playbook update assembled
+    /// from its changed scripts (`imported.update`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub imported: Option<ImportProvenance>,
@@ -125,6 +127,64 @@ pub fn read_provenance_in(playbook_dir: &Path, version: &str) -> Option<VersionP
     let yaml =
         fs::read_to_string(playbook_dir.join("meta").join(format!("{version}.yaml"))).ok()?;
     yaml_serde::from_str(&yaml).ok()
+}
+
+/// The `created_by` of a version an import or a playbook update with
+/// changed scripts wrote.
+pub const CREATED_BY_IMPORT: &str = "import";
+
+/// What the sidecar of a version says about scripts an import or a playbook
+/// update wrote: the one reading every decision about them starts from
+/// ([`super::approval::scripts_verdict`], the carry of a save, the move of
+/// `current`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportRecord {
+    /// No sidecar, or one that reads and names no import: nothing an import
+    /// wrote, as for a version written by hand.
+    None,
+    /// The import record the sidecar holds (its `scripts` may be empty).
+    Recorded(Box<ImportProvenance>),
+    /// The sidecar is there but does not read or parse, or it reads
+    /// `created_by: import` without its import record: what the import
+    /// wrote is unknown, so the version waits as if it held scripts.
+    Unknown,
+}
+
+impl ImportRecord {
+    /// Whether the version waits for an approval that names its digest
+    /// (unless that digest is approved): its record lists scripts, or it
+    /// cannot be told.
+    pub fn holds(&self) -> bool {
+        match self {
+            ImportRecord::None => false,
+            ImportRecord::Recorded(i) => !i.scripts.is_empty(),
+            ImportRecord::Unknown => true,
+        }
+    }
+}
+
+/// The [`ImportRecord`] of `version` of the playbook in `playbook_dir`.
+/// Fails closed: a sidecar that exists and does not read, or that says
+/// `created_by: import` with no `imported` block, is
+/// [`ImportRecord::Unknown`]. Only an absent sidecar (and a version that is
+/// not a safe segment, which no store lists) is [`ImportRecord::None`].
+pub fn import_record_in(playbook_dir: &Path, version: &str) -> ImportRecord {
+    if !is_safe_segment(version) {
+        return ImportRecord::None;
+    }
+    let yaml = match fs::read_to_string(sidecar_path(playbook_dir, version)) {
+        Ok(yaml) => yaml,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return ImportRecord::None,
+        Err(_) => return ImportRecord::Unknown,
+    };
+    match yaml_serde::from_str::<VersionProvenance>(&yaml) {
+        Ok(VersionProvenance {
+            imported: Some(i), ..
+        }) => ImportRecord::Recorded(Box::new(i)),
+        Ok(p) if p.created_by == CREATED_BY_IMPORT => ImportRecord::Unknown,
+        Ok(_) => ImportRecord::None,
+        Err(_) => ImportRecord::Unknown,
+    }
 }
 
 /// Ends the trial of the candidate of the playbook in `playbook_dir`,

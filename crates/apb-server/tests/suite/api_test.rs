@@ -1130,6 +1130,42 @@ edges:
     assert_eq!(json["scope"], "project");
 }
 
+/// `GET /api/playbooks/<id>/versions?scope=global` lists the global
+/// store's versions, needs no workspace, and never answers the project's
+/// versions of the same id; an id only the project holds is 404 there.
+#[tokio::test]
+async fn the_global_versions_are_the_global_store_s() {
+    let cfg = crate::common::config_sandbox().await;
+    let dir = seed();
+    seed_global_playbook(cfg.path(), "dup", GLOBAL_DUP);
+    let (status, json) = get_json(
+        build_router(AppState::new_global()),
+        "/api/playbooks/dup/versions?scope=global",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let versions: Vec<&str> = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["version"].as_str().unwrap())
+        .collect();
+    assert_eq!(versions, ["1.0.0"]);
+    assert_eq!(json[0]["is_current"], true);
+    let (status, _) = get_json(
+        build_router(AppState::new(dir.path().to_path_buf())),
+        "/api/playbooks/implement-task/versions?scope=global",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = get_json(
+        build_router(AppState::new(dir.path().to_path_buf())),
+        "/api/playbooks/implement-task/versions?scope=team",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
 /// An unknown scope answers 400 on the detail and on the fit.
 #[tokio::test]
 async fn an_unknown_scope_is_400() {

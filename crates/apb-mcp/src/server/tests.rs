@@ -443,7 +443,7 @@ async fn playbook_list_returns_success_json_content() {
     let dir = seeded_root();
     let server = WfMcp::new(dir.path().to_path_buf());
     let result = server
-        .playbook_list(Parameters(WorkspaceArg::default()))
+        .playbook_list(Parameters(PlaybookListArgs::default()))
         .await;
     assert_eq!(result.is_error, Some(false));
     assert_eq!(result.content.len(), 1);
@@ -460,6 +460,7 @@ async fn playbook_get_missing_id_surfaces_as_tool_error() {
             workspace: None,
             detail: None,
             estimate: None,
+            scope: None,
         }))
         .await;
     assert_eq!(result.is_error, Some(true));
@@ -482,6 +483,7 @@ async fn playbook_get_default_returns_summary_without_prompts() {
             workspace: None,
             detail: None,
             estimate: None,
+            scope: None,
         }))
         .await;
     assert_eq!(
@@ -553,6 +555,7 @@ async fn playbook_get_default_returns_summary_without_prompts() {
             workspace: None,
             detail: Some("full".to_string()),
             estimate: None,
+            scope: None,
         }))
         .await;
     let full_body = result_text(&full);
@@ -578,6 +581,7 @@ async fn playbook_get_detail_full_returns_full_payload() {
             workspace: None,
             detail: Some("full".to_string()),
             estimate: None,
+            scope: None,
         }))
         .await;
     assert_eq!(result.is_error, Some(false));
@@ -608,6 +612,7 @@ async fn playbook_get_invalid_detail_falls_back_to_summary() {
             workspace: None,
             detail: Some("bogus".to_string()),
             estimate: None,
+            scope: None,
         }))
         .await;
     assert_eq!(
@@ -2145,7 +2150,7 @@ async fn catalog_ranking_runs_off_the_runtime_and_keeps_tier0() {
     };
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let list = server
-        .playbook_list(Parameters(WorkspaceArg::default()))
+        .playbook_list(Parameters(PlaybookListArgs::default()))
         .await;
     assert_eq!(list.is_error, Some(false));
     assert!(
@@ -2759,6 +2764,8 @@ mod redaction;
 mod repair;
 // The scenario capture preview on the run tools.
 mod scenario;
+// The scope of a playbook id on the playbook tools.
+mod scope;
 
 /// Every next-action code maps to a tool this server really serves.
 #[test]

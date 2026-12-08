@@ -452,3 +452,107 @@ pub fn mcp_call(root: &Path, tool: &str, args: serde_json::Value) -> serde_json:
     let _ = child.wait();
     out
 }
+
+/// Runs `apb <args>` in `root` on a pseudo-terminal that is the child's
+/// controlling terminal (a question apb asks reads `/dev/tty`), answering
+/// `answer` once `prompt` appeared. Returns the exit code and everything
+/// the child wrote.
+#[cfg(unix)]
+pub fn run_on_tty(
+    root: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    prompt: &str,
+    answer: &str,
+) -> (Option<i32>, String) {
+    use std::io::{Read as _, Write as _};
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+    use std::os::unix::process::CommandExt as _;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let (mut master, mut slave): (libc::c_int, libc::c_int) = (0, 0);
+    let mut winsize = libc::winsize {
+        ws_row: 40,
+        ws_col: 120,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let winsize_ptr = std::ptr::addr_of_mut!(winsize);
+    // SAFETY: openpty writes two descriptors this function then owns.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            winsize_ptr,
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed");
+    // SAFETY: both descriptors are fresh and owned here.
+    let master = unsafe { OwnedFd::from_raw_fd(master) };
+    let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+    let mut cmd = apb_std();
+    cmd.args(args)
+        .current_dir(root)
+        .stdin(std::process::Stdio::from(slave.try_clone().unwrap()))
+        .stdout(std::process::Stdio::from(slave.try_clone().unwrap()))
+        .stderr(std::process::Stdio::from(slave.try_clone().unwrap()));
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    // SAFETY: only async-signal-safe calls between fork and exec: a new
+    // session, then the pty on stdin as its controlling terminal.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    drop(slave);
+    let seen = Arc::new(Mutex::new(String::new()));
+    let sink = Arc::clone(&seen);
+    let mut reader = std::fs::File::from(master.try_clone().unwrap());
+    let pump = std::thread::spawn(move || {
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            sink.lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    });
+    let mut writer = std::fs::File::from(master.try_clone().unwrap());
+    let limit = Instant::now() + Duration::from_secs(60);
+    let mut answered = false;
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if !answered && seen.lock().unwrap().contains(prompt) {
+            writer.write_all(answer.as_bytes()).unwrap();
+            writer.flush().unwrap();
+            answered = true;
+        }
+        if Instant::now() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("no exit; terminal so far:\n{}", seen.lock().unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // A detached driver keeps the terminal open, so the reader never sees
+    // its end: what the child wrote is read after a short settle, and the
+    // reader thread is left to end with the terminal.
+    std::thread::sleep(Duration::from_millis(300));
+    drop(pump);
+    let text = seen.lock().unwrap().clone();
+    assert!(answered, "the question was never asked:\n{text}");
+    (status.code(), text)
+}

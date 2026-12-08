@@ -29,15 +29,15 @@ Reads (read-only):
 
 | Tool | What it does |
 | --- | --- |
-| `playbook_list` | List of the project's playbooks |
+| `playbook_list` | List of the project's playbooks, or of the global store with `scope: "global"`; each entry carries its `scope` |
 | `playbook_catalog` | Compact structural catalog (project + global scope): trigger, effects, trust, shadowing; `catalog_revision` for cheap repeat calls; optional `query` for opt-in advisory ranking; `fit: true` adds `fit` to every entry that is not shadowed: `ready`, `compatible`, `setup` (how many setup items), `trusted` and `needs_consent` for a run in this project (`fit_error` when no report could be made). The fit depends on the project, so it stays out of `catalog_revision`, and a call with `fit: true` is always answered in full, never `unchanged` |
 | `projects_list` | User's workspace registry: id, name, path, state, and for a git linked worktree its parent project's `parent_workspace_id` |
 | `playbook_howto` | Tier 2: authoring detail (pull only when creating/reworking) |
 | `playbook_interview` | Tier 2: the interview guide for building a playbook from a user interview (pull only when the user describes a process to automate) |
 | `setup_howto` | Tier 2: the installing agent's procedure (`docs/AGENT-SETUP.md`): doctor, setup plan, at most five questions to the user, adapting the defaults by forking them, apply by digest, verification, undo and what still needs the person (pull when installing or configuring apb for a user) |
 | `setup_plan` | What `apb setup apply` would do on this machine, the same JSON as `apb setup plan --json`: `schema`, `digest`, `ready`, `refusal`, `actions` (each with `kind`, `target`, `detail`, `reversible`, `undo`, `params`), `warnings`, `manual` (host entries to add by hand, with the exact `snippet`), `needs_person`, `suggestions` (review helpers with `role`, `why`, `check`, `examples`, `found` (on PATH and answering its version check) and `required`, true when one is found here and its review step must run; never installed) and `observed` (agents, subscriptions, default playbooks and skills with their state, role profiles with `independence`, MCP hosts, sandbox, `trackers` for information only; with `project: true` this project's standing block). Writes nothing, so a run step may read it too; applying (refused inside a run step) is the CLI step `apb setup apply --plan <digest>`, never an MCP call |
-| `playbook_get` | Playbook definition by id and (optional) version; `detail` selects `summary` (default: interface only, no node prompt bodies) or `full` (complete authoring payload); `estimate: true` adds `estimate`, what a run of the version takes and spends (see Run budget below) |
-| `playbook_validate` | Validate a playbook, list of issues, including a profile or a script a run would not find (V91, V92); `valid` is false only on an error, and V91 is a warning when only the global store could provide the profile |
+| `playbook_get` | Playbook definition by id and (optional) version; an id without `scope` is the project's playbook, `scope: "global"` reads the global store, and the answer carries `scope`; `detail` selects `summary` (default: interface only, no node prompt bodies) or `full` (complete authoring payload, with `scripts`: each script of the version with `path`, `sha256`, `bytes`, `executable` and `content`, its text, for a UTF-8 file of at most 1 MiB, else `content_omitted` `binary` or `too_large`); `estimate: true` adds `estimate`, what a run of the version takes and spends, for a global id the estimate of a global start (see Run budget below); a global id carries no `candidate` |
+| `playbook_validate` | Validate a playbook, list of issues, including a profile or a script a run would not find (V91, V92); `valid` is false only on an error, and V91 is a warning when only the global store could provide the profile; `scope: "global"` validates the global playbook with the rules of a global one (V14), and the answer carries `scope` |
 | `playbook_trash_list` | The project's deleted playbooks, newest first: `name` (the restore handle), `id`, `deleted_at_ms`, `versions`, `current`, and `conflict` (a playbook with that id exists again) |
 | `playbook_prepare_run` | Phase 1 of a cross-workspace run: preflight + a signed `plan_token` (executes nothing); the plan lists the parent's and every sub-playbook child's digest and trust, and `estimate` (see Run budget below) |
 | `runs_list` | List of runs; `needs_look` (`reasons`: `regression`, `findings`, `warnings`, `unknown_sends`, `list_items`, with the `regressions`, `findings` and `warnings` counts, plus `unknown_sends` and `list_items` when not zero) marks a run with a baseline regression, notes its attempts reported, sends whose outcome is not known or list items that need a look, absent when none (see Run outcome below). Filters: `{ workspace?, playbook?, scope?, fields? }`, `scope` `project` or `global` (the run's `run_provenance.origin`, `project` without one), `fields` `name=value` terms over the params the run's own start definition marks `search: true` (equality, AND, at most 8; `text` compared without case after trimming, `enum` exactly, `int` as a number, `bool` as `true` or `false`). Without a filter the answer is the plain array, unchanged; with one it is `{ runs, not_indexed, withheld }`, each row with `scope` and `search` (`{ state: "indexed", fields: [{ name, state, value? }] }` or `{ state: "not_indexed" }`, a field `state` one of `value`, `too_long`, `withheld`, `absent`, `invalid`, its `value` only in `value`). `not_indexed` counts the runs the playbook and scope filters kept that have no search fields (left out of `runs` when `fields` are given); `withheld` the runs a term left out because that field is withheld or too long. A credential-shaped value, one over 200 characters or one the run redactor would change is never returned or matched. The fields are computed while listing, nothing is stored; HOWTO-authoring "Search params" |
@@ -100,11 +100,11 @@ Mutations (destructive):
 | `playbook_run` | Run a playbook (spawns agents, changes project files). Server-side policy gate: draft/untrusted/cross-workspace are rejected, and a playbook whose tree declares `irreversible` needs `confirm_irreversible` with the refusal's `consent_nonce` after asking the person (`irreversible_requires_confirmation` otherwise; see below). `worktree` gives the run its own working tree (a directory in the project or a git worktree of it): its nodes run there and it does not wait on runs over other trees. `execution: "host"` (only when the person asks for mono, host or single-agent mode, or for your own subagents) spawns no agent CLI: every agent step becomes a host task, and the run always starts in the background; see "Host execution mode" below. `budget` limits the run's spend (see Run budget below). `notify` (only when the person asked to hear about the run) is `true`, `false` or `{ on, finished, target }` (see Notifications below). `remember: true` keeps the call's `params` and `instruction` for this playbook in this project once the start succeeded (a refused or failed start remembers nothing); the answer lists `remembered` (names), `not_remembered` (`name`, `reason`: a secret param, a param named like a credential or a credential-shaped value is never stored) and `memory_diagnostics` when earlier memory was replaced. Every successful start answer lists `recalled`: the params (and `instruction`) the start took from this project's memory, absent when none. `unattended: true` (only when the person asked for a run nobody watches) starts it unattended; see Unattended runs below. `deadline` (a duration such as `45m`) ends the run aborted `deadline_exceeded` once it has run that long, the time a person paused it left out; it overrides the playbook's `deadline:` and is refused `deadline_invalid` when it does not parse. `start_key` (the scheduler's or event's id) makes the start happen once: a repeat with the same arguments answers `{ run_id, already_started: true, status }` instead of starting another (follow it with `run_wait`), another request under the key is refused `start_key_conflict` naming the `run_id`, a key that does not pass the check `start_key_invalid`; `start_key_reuse: true` (a person's decision, never a run step's) starts a new run under a key whose run failed or was aborted |
 | `playbook_capture` | Distill an action into a draft playbook in the chosen scope (not executed until trial) |
 | `playbook_trial` | Trial run of a draft against the effects matrix: filesystem writes go into a git worktree with a diff; irreversible effects are forbidden. A version imported with scripts and not approved by digest is refused (`policy_refusal` with `imported_scripts_require_approval`), as on `playbook_run`. Accepts an `instruction`, exactly like `playbook_run` |
-| `playbook_approve` | Activation after trial/confirmation: digest trusted, lifecycle active. A version an import wrote with scripts needs `digest`, its exact trust digest: without it the answer is `digest_required` with the `digest` and the `scripts` (path, sha256, bytes) to show the person, and a digest that is not the content now is `digest_mismatch`; neither changes anything. This records consent, it does not stop you: show the person the scripts before you approve, since the approval is recorded as yours (`agent_generated`) |
+| `playbook_approve` | Activation after trial/confirmation: digest trusted, lifecycle active, recorded as yours (`agent_generated`; the answer's `origin`). A version an import or an update wrote with scripts is a person's to approve: the answer is `script_approval_needs_a_person` with the `version`, the `digest`, the `scripts` (path, sha256, bytes) and the `command` the person runs at an interactive terminal (`apb trust approve <id> [--scope global] --version <v> --digest <d>`); show the person the scripts and the command. Only where the machine's `policy.yaml` sets `trust.agent_script_approval: allow` (a project's file can only narrow it) do you approve such a version, by `digest`, its exact trust digest: without it the answer is `digest_required` with the `digest` and the `scripts`, and a digest that is not the content now is `digest_mismatch`. Under a config dir redirected away from the default one the setting counts only where the default one's `policy.yaml` allows it too. A run step (`APB_RUN_ID` or `APB_HOST_TASK` set) approves nothing: the call is a tool error, whatever the setting. No refusal changes anything; approvals recorded earlier keep their effect |
 | `playbook_execute_plan` | Phase 2: execute a confirmed cross-workspace plan by `plan_token`; takes `budget` like `playbook_run` |
 | `suggestion_dismiss` | Record the user's decline of a save-as-playbook suggestion: `kind` `soft` (a not-now decline whose silence escalates along the backoff schedule) or `hard` (an explicit never-again, the default so an old-style call is unchanged), a one-sentence `synopsis` of the action, and `scope` `project` (default) or `global`. The `pattern` must be a lowercase slug (`[a-z0-9][a-z0-9-]*`, at most 64 chars), so the record stays addressable by `apb suggestions` and the dashboard. Returns the stored record with the server-computed `snoozed_until`, plus a `diagnostics` array when the `suggestions:` config section is invalid or a broken store had to be moved aside. A project-scope dismiss on a directory with no `.apb` yet initializes it, since the call only happens on a root the user already connected apb to |
 | `playbook_create` | New playbook or a new minor version (creating via the tool approves the digest); a definition equal to the current version creates nothing and answers `unchanged: true` |
-| `playbook_update` | New minor version of an existing playbook (approves the saved digest, like create); `unchanged: true` when the definition did not change |
+| `playbook_update` | New minor version of an existing playbook (approves the saved digest, like create); `unchanged: true` when the definition did not change. An id without `scope` is the project's playbook, `scope: "global"` writes the global store (a shipped `apb-` id is refused); the answer carries `scope`. It keeps the base version's scripts unless `scripts` (files `{ path, content, executable }` written over them, each path relative to `scripts/`) or `remove_scripts` (paths to delete) change them; a changed tree waits for a digest approval, and the answer then carries `approval: digest_required`, `digest`, `scripts`, the `command` a person runs at an interactive terminal to approve them, and an `instruction`: by default it asks you to show the scripts and the command to the person, and only where the machine's `policy.yaml` sets `trust.agent_script_approval: allow` does it say to approve with `playbook_approve` after the person agreed (never to an update made from a run step, which never approves). An update writes on the `current` it read: when `current` moved meanwhile, it answers `{ error: "conflict", id, scope, version, detail }`, `version` being the version it kept (not current, not approved), with its approval members. When the version was written but its approval state could not be read, the answer keeps the version and carries `approval: unknown` with `approval_error` |
 | `playbook_delete` | Soft delete to trash (`.apb/trash/<id>-<millis>`; runs stay) |
 | `playbook_trash_restore` | Restore a trash entry by `name`, or a playbook id's latest deletion, with every version; the restored current version is approved like a save when it has no scripts. A playbook that exists again under the id is a conflict and nothing moves. Current workspace only |
 | `trust_revoke` | Revoke approvals: `target` is a digest (exactly that approval) or an id (every approval under it; `kind` narrows it). Returns what was revoked. The same path as `apb trust revoke` and the dashboard's Trust view |
@@ -244,26 +244,41 @@ the gate checked.
 
 A save through apb itself - `playbook_create` / `playbook_update`, the
 dashboard editor - goes through one save path
-(`apb_core::versioning::save_definition`). A definition equal to the current
+(`apb_core::versioning::save_definition`, over the project's or the global
+store: `save_definition_in`). A definition equal to the current
 version (compared in the stored form, the `version:` field and formatting set
 aside) writes nothing: no version is created, trust is untouched and the
 answer carries `unchanged: true`. Otherwise the save approves the digest it wrote:
 the user asked for that write, so its result is trusted (the same rule as
 `profile_write`). A save writes YAML only and carries the base version's
 scripts along, so a result with scripts is approved only when its base was
-approved and the scripts are unchanged. `apb import` is the exception
+approved and the scripts are unchanged. `playbook_update` with `scripts` or
+`remove_scripts` changes them: a tree equal to the base's is such a save, an
+empty one a save without scripts (approved like any save), and a changed
+tree is written by the import path from a bundle apb assembles from the
+update (`imported.update` names the channel it came through, `mcp`,
+`terminal` or `cli_unattended`, never a person, and the version it was
+written on), so it waits for an approval of its exact digest like an import, for an
+update through MCP and through `apb update` alike. `apb import` is the exception
 (`apb_core::versioning::save_imported`): it writes the YAML and the bundle's
 scripts as one new version (a format-2 bundle that lists no scripts gives a
 version without scripts) and never approves it, with or without scripts,
 because the bundle came from elsewhere; the import says so, and the version
 waits for `playbook_approve` (or a run confirmation) like any untrusted
 content. A version imported with scripts goes further: it runs only after an
-approval that names its exact digest (`playbook_approve` with `digest`, or
-`apb trust approve --digest`), for the playbook and every sub-playbook, and
-`acknowledge_untrusted` does not stand in for it (refusal
+approval that names its exact digest, for the playbook and every
+sub-playbook, and `acknowledge_untrusted` does not stand in for it (refusal
 `imported_scripts_require_approval` with `id`, `version`, `digest` and
-`scripts`). A script changed after the approval digests differently and needs
-a new one. The rule rests on the import record in the version's provenance
+`scripts`). That approval is a person's: `apb trust approve <id> --version
+<v> --digest <d>` at an interactive terminal outside a run step, after
+typing the playbook's id. `playbook_approve` is refused
+`script_approval_needs_a_person` with that command, unless the machine's
+`policy.yaml` sets `trust.agent_script_approval: allow` (docs/GUARDRAILS.md
+"Who approves scripts"); then `playbook_approve` with `digest` approves it,
+recorded as the agent's. From a run step `playbook_approve` is refused
+whatever the setting. A script changed after the approval digests
+differently and needs a new one, and a version whose import record does not
+read waits the same way. The rule rests on the import record in the version's provenance
 sidecar: it hardens the import path, while content someone writes into the
 repository directly is untrusted repository content as before. A restore from the trash
 (`playbook_trash_restore`, the dashboard's Trash view, `apb trash restore`)
@@ -556,10 +571,13 @@ index of the one to lead with, and `stop` is one verdict over all of them:
   `supervisor_abort`, `resume_run`, `resume_with_budget`, `retry_now`,
   `resolve_intent`, `wait_again`, `patch_playbook`, `rerun_from_run`,
   `read_report`) and `run_id`: the run it acts on, a child's id for a
-  child's wait; a failed run lists `patch_playbook` (a project run:
-  `playbook_update`), `rerun_from_run` (`playbook_run` with
-  `continued_from`) and `resume_run` with `from_node`, after any send to
-  resolve (see "When the run ends failed" in `docs/HOST-INTEGRATION.md`);
+  child's wait; a failed run lists `patch_playbook` (a project or a
+  global run that did not read external data: `playbook_update` with `id`
+  and `scope` given, `yaml` to fill and `scripts` optional; on the CLI
+  `apb update --scope=<scope> <id> <file>`), `rerun_from_run`
+  (`playbook_run` with `continued_from`) and `resume_run` with
+  `from_node`, after any send to resolve (see "When the run ends failed"
+  in `docs/HOST-INTEGRATION.md`);
 - `tool` and `arguments`: the tool that takes it and the arguments it
   carries, `request` among them for a question or a review (pass it back
   unchanged: an answer to a request that a later round replaced, or that
