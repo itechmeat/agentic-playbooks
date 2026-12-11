@@ -55,12 +55,14 @@ jobs:
             # clippy and the suite. The ceiling is headroom; a stuck TEST is
             # caught far earlier, and by name, by nextest's per-test
             # terminate-after (.config/nextest.toml).
-            timeout: 45
+            timeout: 60
           - name: macos-intel
             runner: macos-15-intel
             linux: false
-            # The slowest leg (measured about 17 minutes of checks, cold).
-            timeout: 45
+            # The slowest leg (measured about 17 minutes of checks cold; a
+            # slow runner took 14 minutes of clippy and 16 of test build
+            # alone and hit a 45 minute ceiling with nothing failing).
+            timeout: 90
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout }}
     steps:

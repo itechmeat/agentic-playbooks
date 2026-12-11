@@ -536,7 +536,8 @@ mod tests {
         assert_eq!(loaded.file.entries, ["x"]);
     }
 
-    /// Two writers interleaving through `transact` lose nothing.
+    /// Two writers interleaving through `transact` lose nothing, and each
+    /// change runs while the file's lock is held.
     #[test]
     fn transact_serializes_writers() {
         let tmp = tempfile::tempdir().unwrap();
@@ -546,20 +547,38 @@ mod tests {
                 let root = root.clone();
                 std::thread::spawn(move || {
                     for i in 0..100 {
-                        transact(
-                            &root,
-                            Scope::Project,
-                            "p",
-                            Unsigned::Refuse,
-                            |f: &mut Doc| {
-                                let n = f.entries.len();
-                                // Widen the window between the read and the write.
-                                std::thread::yield_now();
-                                f.entries.push(format!("{t}-{i}-{n}"));
-                                Ok::<_, StoreError>(((), true))
+                        // A waiter that lost every round to the other writer
+                        // is told to try again; the test does, so the proof
+                        // never depends on how fast the machine is.
+                        crate::retry_while_busy(
+                            || {
+                                transact(
+                                    &root,
+                                    Scope::Project,
+                                    "p",
+                                    Unsigned::Refuse,
+                                    |f: &mut Doc| {
+                                        // Mutual exclusion, without timing: inside
+                                        // the transaction the lock is taken.
+                                        let held = crate::fsutil::try_lock_dir(
+                                            &dir(&root, Doc::DIR, Scope::Project),
+                                            "p.json.lock",
+                                        );
+                                        assert_eq!(
+                                            held.map(drop).map_err(|e| e.kind()),
+                                            Err(std::io::ErrorKind::WouldBlock),
+                                            "the lock is free inside a transaction"
+                                        );
+                                        let n = f.entries.len();
+                                        // Widen the window between the read and the write.
+                                        std::thread::yield_now();
+                                        f.entries.push(format!("{t}-{i}-{n}"));
+                                        Ok::<_, StoreError>(((), true))
+                                    },
+                                )
                             },
-                        )
-                        .unwrap();
+                            |e| matches!(e, StoreError::Io(io) if crate::io_lock_busy(io)),
+                        );
                     }
                 })
             })

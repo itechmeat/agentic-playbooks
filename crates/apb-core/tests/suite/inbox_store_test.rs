@@ -3,7 +3,7 @@
 //! tempdir, so none of them touches process env and none needs the shared
 //! env lock.
 
-use apb_core::connector::inbox::{Appended, Inbox, InboxGap, Retention};
+use apb_core::connector::inbox::{Appended, Inbox, InboxError, InboxGap, Retention};
 use serde_json::json;
 
 fn inbox(dir: &tempfile::TempDir) -> Inbox {
@@ -392,9 +392,24 @@ fn two_concurrent_appenders_get_unique_sequence_numbers() {
             let box_ = Inbox::at(&base, "echo-hooks", "main").unwrap();
             let mut seqs = Vec::new();
             for i in 0..25u32 {
-                match box_.append(&format!("w{worker}-{i}"), &serde_json::json!({"w": worker})) {
-                    Ok(Appended::Stored(seq)) => seqs.push(seq),
-                    other => panic!("append failed: {other:?}"),
+                // The store's lock is not fair and answers "try again" after
+                // about two seconds, so a waiter that lost every round to the
+                // other appender retries: the proof never depends on speed.
+                // The 30 s guard stays well below the lock's 60 s stale limit,
+                // so a lock never released fails here instead of being stolen.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                loop {
+                    match box_.append(&format!("w{worker}-{i}"), &serde_json::json!({"w": worker}))
+                    {
+                        Ok(Appended::Stored(seq)) => break seqs.push(seq),
+                        Err(InboxError::Io(_, msg))
+                            if msg.ends_with("is held by a live owner; try again")
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        other => panic!("append failed: {other:?}"),
+                    }
                 }
             }
             seqs

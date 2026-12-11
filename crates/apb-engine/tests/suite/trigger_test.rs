@@ -2791,10 +2791,13 @@ fn a_save_past_the_rules_read_cap_is_refused_and_the_store_stays_usable() {
     let root = rig.root();
     let path = signed_store::file::<RulesFile>(&root, Scope::Project, "rules");
     let cap = apb_core::signed_store::NO_LINKS_CAP;
-    // A valid rule that is mostly bulk: a static key of about half a
-    // megabyte (validation checks that the template parses, not its
-    // length).
-    let bulk = "k".repeat(512 * 1024);
+    // A valid rule that is mostly bulk: a static key of two fifths of the
+    // cap (validation checks that the template parses, not its length), so
+    // two saves fit and the third would pass the cap. Each save re-reads,
+    // verifies and rewrites the whole file, so a few large saves keep the
+    // work small where many small ones made it grow with the square of the
+    // file.
+    let bulk = "k".repeat((cap * 2 / 5) as usize);
     let mut names: Vec<String> = Vec::new();
     for n in 1..40 {
         let name = format!("bulk-{n}");

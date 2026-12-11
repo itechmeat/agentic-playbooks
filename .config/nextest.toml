@@ -60,3 +60,29 @@ test-threads = 8
 # Let the whole run finish and report every failure rather than stopping at the
 # first: a hang is worth knowing about even if another test already failed.
 fail-fast = false
+
+# An output over the snapshot limit has to be produced, captured and
+# scrubbed to prove it is named as such: more than 16 MiB of output, with no
+# smaller limit a test could use. Honestly slow, not hung: about 5s here and
+# 62s on the slowest release gate runner. It gets a wider ceiling in both
+# profiles instead of a smaller proof.
+[[profile.ci.overrides]]
+filter = "test(=result_snapshot_test::an_output_over_the_snapshot_limit_is_named_as_such)"
+slow-timeout = { period = "120s", terminate-after = 3 }
+
+[[profile.default.overrides]]
+filter = "test(=result_snapshot_test::an_output_over_the_snapshot_limit_is_named_as_such)"
+slow-timeout = { period = "120s", terminate-after = 3 }
+
+# The rules-store cap tests fill the store to its 8 MiB read cap, and every
+# save, read and sweep of the near-cap file is a full pass over it. Their
+# work was already cut to two large saves; this wider ceiling is a margin
+# for slow runners (one release gate runner was twice as slow as another),
+# not a retry.
+[[profile.ci.overrides]]
+filter = "(package(agentic-playbooks-engine) & test(=trigger_test::a_save_past_the_rules_read_cap_is_refused_and_the_store_stays_usable)) | (package(agentic-playbooks-core) & test(=trigger::rule::tests::an_approval_past_the_rules_cap_is_refused_with_the_file_unchanged))"
+slow-timeout = { period = "120s", terminate-after = 3 }
+
+[[profile.default.overrides]]
+filter = "(package(agentic-playbooks-engine) & test(=trigger_test::a_save_past_the_rules_read_cap_is_refused_and_the_store_stays_usable)) | (package(agentic-playbooks-core) & test(=trigger::rule::tests::an_approval_past_the_rules_cap_is_refused_with_the_file_unchanged))"
+slow-timeout = { period = "120s", terminate-after = 3 }

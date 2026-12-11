@@ -113,15 +113,32 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 let mut seqs = Vec::new();
                 for i in 0..10u32 {
-                    seqs.push(
-                        post_signal(
+                    // The lock is not fair and answers "try again" after
+                    // about two seconds: a poster that lost every round to
+                    // the others retries, so the proof never depends on speed.
+                    // The 30 s guard stays well below the lock's 60 s stale
+                    // limit, so a lock never released fails here.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    let seq = loop {
+                        match post_signal(
                             &run_dir,
                             SignalCommand {
                                 key: format!("w{worker}-{i}"),
                             },
-                        )
-                        .unwrap(),
-                    );
+                        ) {
+                            Ok(seq) => break seq,
+                            Err(EngineError::Io(e))
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    && e.to_string()
+                                        .ends_with("is held by a live owner; try again")
+                                    && std::time::Instant::now() < deadline =>
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            Err(e) => panic!("{e}"),
+                        }
+                    };
+                    seqs.push(seq);
                 }
                 seqs
             }));

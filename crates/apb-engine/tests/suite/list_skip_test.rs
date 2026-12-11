@@ -463,7 +463,7 @@ fn stub_copy(root: &Path, name: &str) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// One row of [`every_configured_input_reruns_every_item`].
+/// One row of [`configured_input_rows`].
 struct Row {
     name: &'static str,
     /// Run before the first run (a setup the row's input needs).
@@ -486,10 +486,11 @@ struct Row {
 /// item is skipped. The execution mode and a granted account's field are
 /// compared at the work fingerprint (`scheduler::cache` tests): host mode
 /// refuses list nodes at start, and an account needs a connector the agent
-/// stub cannot call.
-#[test]
-fn every_configured_input_reruns_every_item() {
-    let rows = [
+/// stub cannot call. Each row is checked by [`check_configured_input`], a
+/// few rows per test (the `every_configured_input_reruns_every_item_rows_*`
+/// tests), so no single test does all of the runs.
+fn configured_input_rows() -> Vec<Row> {
+    vec![
         Row {
             name: "nothing",
             before: noop,
@@ -742,131 +743,168 @@ fn every_configured_input_reruns_every_item() {
             configured_program: false,
             reruns: true,
         },
-    ];
-    for row in rows {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let base = |root: &Path| {
-            if row.name == "the resolved worktree path" {
-                RunOptions {
-                    worktree: Some(root.join("trees/a").to_string_lossy().into_owned()),
-                    ..base_opts(root)
-                }
-            } else {
-                base_opts(root)
+    ]
+}
+
+fn check_configured_input(row: &Row) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let base = |root: &Path| {
+        if row.name == "the resolved worktree path" {
+            RunOptions {
+                worktree: Some(root.join("trees/a").to_string_lossy().into_owned()),
+                ..base_opts(root)
             }
-        };
-        crate::list_run_test::seed(root, &agent_skip_playbook(), &[]);
-        let prog = stub(root, "");
-        let cfg = cfg_dir(root);
-        fs::create_dir_all(&cfg).unwrap();
-        let _env = Env::set(
-            &prog,
-            &[
-                ("APB_CONFIG_DIR", &cfg.to_string_lossy()),
-                ("APB_DECISIONS_ALLOW_FAKE", "1"),
-            ],
-        );
-        let _cmd = row
-            .configured_program
-            .then(|| common::EnvVar::remove("APB_AGENT_CMD"));
-        apb_core::run_origin::ensure_key().unwrap();
-        (row.before)(root);
-        let first = run_with(root, base(root));
-        assert_eq!(
-            first.outcome,
-            RunStatus::Succeeded,
-            "{}: the first run",
-            row.name
-        );
-        assert_eq!(
-            agent_runs(root),
-            2,
-            "{}: the first run works both items",
-            row.name
-        );
-        // The control: the same input again, in this row's own setup, skips
-        // every item, so skipping works here before the input changes.
-        let control = run_with(root, base(root));
-        let ev = events(root, &control.run_id);
-        assert_eq!(
-            settlements(&ev)
-                .iter()
-                .filter(|(_, f, _)| f.as_deref() == Some(first.run_id.as_str()))
-                .count(),
-            2,
-            "{}: the control run skips both items: {:?} {:?}",
-            row.name,
-            skip_reads(&ev),
-            skip_refused(&ev)
-        );
-        let before = agent_runs(root);
-        assert_eq!(before, 2, "{}: the control worked nothing", row.name);
-        // The items of the list the changed run works: the added inline
-        // item's row lists a third.
-        let current: &[&str] = if row.name == "an added inline item" {
-            &["a", "b", "c"]
         } else {
-            &["a", "b"]
-        };
-        let runs_before: Vec<u32> = current
-            .iter()
-            .map(|id| crate::list_run_test::runs_of(root, id))
-            .collect();
-        (row.change)(root);
-        let changed = run_with(root, (row.second)(root));
-        let ev = events(root, &changed.run_id);
-        let skipped = settlements(&ev)
-            .iter()
-            .filter(|(_, from, _)| from.is_some())
-            .count();
-        let worked_now = agent_runs(root) - before;
-        // The set came from the control run with both items, and the visit
-        // recorded no refusal: the only reason left to rerun is a skip
-        // digest that no longer matches.
-        let reads = skip_reads(&ev);
-        assert_eq!(reads.len(), 1, "{}", row.name);
-        assert_eq!(
-            reads[0].1.source.as_deref(),
-            Some(control.run_id.as_str()),
-            "{}: the source",
-            row.name
-        );
-        assert_eq!(
-            reads[0]
-                .1
-                .items
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            ["a", "b"],
-            "{}: both items in the set",
-            row.name
-        );
-        assert_eq!(skip_refused(&ev), vec![None], "{}: no refusal", row.name);
-        if row.reruns {
-            // Every item of the current list was invoked again, each by
-            // its own id.
-            let ran: Vec<&str> = current
-                .iter()
-                .zip(&runs_before)
-                .filter(|(id, was)| crate::list_run_test::runs_of(root, id) > **was)
-                .map(|(id, _)| *id)
-                .collect();
-            assert!(
-                ran == current && skipped == 0,
-                "{}: every item runs again (ran {ran:?} of {current:?}, {skipped} skipped)",
-                row.name
-            );
-        } else {
-            assert_eq!(
-                (worked_now, skipped),
-                (0, 2),
-                "{}: every item is skipped",
-                row.name
-            );
+            base_opts(root)
         }
+    };
+    crate::list_run_test::seed(root, &agent_skip_playbook(), &[]);
+    let prog = stub(root, "");
+    let cfg = cfg_dir(root);
+    fs::create_dir_all(&cfg).unwrap();
+    let _env = Env::set(
+        &prog,
+        &[
+            ("APB_CONFIG_DIR", &cfg.to_string_lossy()),
+            ("APB_DECISIONS_ALLOW_FAKE", "1"),
+        ],
+    );
+    let _cmd = row
+        .configured_program
+        .then(|| common::EnvVar::remove("APB_AGENT_CMD"));
+    apb_core::run_origin::ensure_key().unwrap();
+    (row.before)(root);
+    let first = run_with(root, base(root));
+    assert_eq!(
+        first.outcome,
+        RunStatus::Succeeded,
+        "{}: the first run",
+        row.name
+    );
+    assert_eq!(
+        agent_runs(root),
+        2,
+        "{}: the first run works both items",
+        row.name
+    );
+    // The control: the same input again, in this row's own setup, skips
+    // every item, so skipping works here before the input changes.
+    let control = run_with(root, base(root));
+    let ev = events(root, &control.run_id);
+    assert_eq!(
+        settlements(&ev)
+            .iter()
+            .filter(|(_, f, _)| f.as_deref() == Some(first.run_id.as_str()))
+            .count(),
+        2,
+        "{}: the control run skips both items: {:?} {:?}",
+        row.name,
+        skip_reads(&ev),
+        skip_refused(&ev)
+    );
+    let before = agent_runs(root);
+    assert_eq!(before, 2, "{}: the control worked nothing", row.name);
+    // The items of the list the changed run works: the added inline
+    // item's row lists a third.
+    let current: &[&str] = if row.name == "an added inline item" {
+        &["a", "b", "c"]
+    } else {
+        &["a", "b"]
+    };
+    let runs_before: Vec<u32> = current
+        .iter()
+        .map(|id| crate::list_run_test::runs_of(root, id))
+        .collect();
+    (row.change)(root);
+    let changed = run_with(root, (row.second)(root));
+    let ev = events(root, &changed.run_id);
+    let skipped = settlements(&ev)
+        .iter()
+        .filter(|(_, from, _)| from.is_some())
+        .count();
+    let worked_now = agent_runs(root) - before;
+    // The set came from the control run with both items, and the visit
+    // recorded no refusal: the only reason left to rerun is a skip
+    // digest that no longer matches.
+    let reads = skip_reads(&ev);
+    assert_eq!(reads.len(), 1, "{}", row.name);
+    assert_eq!(
+        reads[0].1.source.as_deref(),
+        Some(control.run_id.as_str()),
+        "{}: the source",
+        row.name
+    );
+    assert_eq!(
+        reads[0]
+            .1
+            .items
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["a", "b"],
+        "{}: both items in the set",
+        row.name
+    );
+    assert_eq!(skip_refused(&ev), vec![None], "{}: no refusal", row.name);
+    if row.reruns {
+        // Every item of the current list was invoked again, each by
+        // its own id.
+        let ran: Vec<&str> = current
+            .iter()
+            .zip(&runs_before)
+            .filter(|(id, was)| crate::list_run_test::runs_of(root, id) > **was)
+            .map(|(id, _)| *id)
+            .collect();
+        assert!(
+            ran == current && skipped == 0,
+            "{}: every item runs again (ran {ran:?} of {current:?}, {skipped} skipped)",
+            row.name
+        );
+    } else {
+        assert_eq!(
+            (worked_now, skipped),
+            (0, 2),
+            "{}: every item is skipped",
+            row.name
+        );
     }
+}
+
+/// The rows from `from` to `to` (the end when `None`) of
+/// [`configured_input_rows`]. The last test takes every row from its start
+/// on, so a new row is always covered.
+fn check_configured_inputs(from: usize, to: Option<usize>) {
+    let rows = configured_input_rows();
+    let to = to.unwrap_or(rows.len());
+    assert!(
+        from < to && to <= rows.len(),
+        "rows {from}..{to} of {}",
+        rows.len()
+    );
+    for row in &rows[from..to] {
+        check_configured_input(row);
+    }
+}
+
+#[test]
+fn every_configured_input_reruns_every_item_rows_0_to_4() {
+    check_configured_inputs(0, Some(5));
+}
+
+#[test]
+fn every_configured_input_reruns_every_item_rows_5_to_9() {
+    check_configured_inputs(5, Some(10));
+}
+
+#[test]
+fn every_configured_input_reruns_every_item_rows_10_to_14() {
+    check_configured_inputs(10, Some(15));
+}
+
+#[test]
+fn every_configured_input_reruns_every_item_rows_15_on() {
+    check_configured_inputs(15, None);
 }
 
 /// Items accepted with a note while the judge use was off (no decisions

@@ -99,7 +99,7 @@ What it needs:
 To pin a release, name its version:
 
 ```sh
-cargo install --locked agentic-playbooks --version 1.1.1
+cargo install --locked agentic-playbooks --version 1.1.2
 ```
 
 A release candidate is never chosen without its version; install one only

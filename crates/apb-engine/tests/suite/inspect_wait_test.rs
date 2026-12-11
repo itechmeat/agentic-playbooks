@@ -26,12 +26,14 @@ fn wait_wake_returns_none_promptly_when_run_already_finished() {
     .unwrap();
 
     let started = std::time::Instant::now();
-    // The timeout is deliberately larger than detecting the terminal event should take,
-    // but the test must not wait it out fully - completion is visible right on the first poll.
-    let res = wait_wake(dir.path(), "r1", None, Duration::from_secs(1)).unwrap();
+    // The timeout is far larger than detecting the terminal event takes on
+    // any machine, and the test must not wait it out: completion is visible
+    // right on the first poll, so half the timeout tells the two apart.
+    let timeout = Duration::from_secs(60);
+    let res = wait_wake(dir.path(), "r1", None, timeout).unwrap();
     assert!(res.is_none());
     assert!(
-        started.elapsed() < Duration::from_millis(800),
+        started.elapsed() < timeout / 2,
         "should return promptly, not wait out the full timeout"
     );
 }

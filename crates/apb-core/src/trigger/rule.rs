@@ -1664,8 +1664,11 @@ name: triage-new-issues
         let cap = crate::signed_store::NO_LINKS_CAP;
         let rules_path = crate::signed_store::file::<RulesFile>(fx.path(), Scope::Project, "rules");
         // Bulk rules (the bulk rides in the rule's `key`) until the next
-        // save would cross the cap.
-        let bulk = "k".repeat(512 * 1024);
+        // save would cross the cap: two fifths of the cap each, so two fit
+        // and the third is refused. Each save re-reads, verifies and
+        // rewrites the whole file, so a few large saves keep the work small
+        // where many small ones made it grow with the square of the file.
+        let bulk = "k".repeat((cap * 2 / 5) as usize);
         let mut last = None;
         for n in 1..40 {
             let doc = format!(

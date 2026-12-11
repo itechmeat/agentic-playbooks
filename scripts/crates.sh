@@ -94,10 +94,16 @@ renamed=0
 # locals are gone and `set -u` would fail on them.
 installed_home=""
 installed_dest=""
+# The verification target directory of `check` once it is set (global for
+# the same reason).
+VERIFY_DIR=""
 cleanup() {
   if [ "${renamed}" = 1 ]; then
     git_plain checkout -- crates/apb-cli/Cargo.toml Cargo.lock
   fi
+  # In a subshell: its `die` exits only that shell, so the removals below
+  # still run when the run already failed.
+  if [ -n "${VERIFY_DIR}" ]; then (remove_own_registry_sources) || true; fi
   rm -rf "${work}"
   if [ -n "${installed_home}" ]; then rm -rf "${installed_home}"; fi
   if [ -n "${installed_dest}" ]; then rm -rf "${installed_dest}"; fi
@@ -397,11 +403,181 @@ require_path() {
   grep -qxF -- "$3" "$2" || die "$1: the package does not hold $3"
 }
 
+# Verification state of `check`.
+#
+# `cargo package` verifies each crate against its siblings served from a
+# temporary local registry under its target directory. Cargo treats a
+# registry package as immutable: the sources it unpacked under
+# $CARGO_HOME/registry/src/<registry id>/ and the build output of the same
+# name and version are reused by the next run, even though the workspace
+# changed under an unchanged version. So `check` verifies in its own target
+# and build directory, `<target>/crates-sh-verify`, where every unit of this
+# workspace's packages is a verification build, and before each run it
+# removes those units (third-party build output stays warm) and the
+# unpacked sources of its own temporary registry from an earlier run.
+#
+# Build output of a package lives, per profile directory (`debug`, or
+# `<triple>/debug`), in one of two layouts: before cargo 1.100 in
+# `.fingerprint/<package>-<hash>`, `build/<package>-<hash>` and
+# `deps/[lib]<crate>-<hash>.*`; from cargo 1.100 in
+# `build/<package>/<hash>/` (fingerprint and output together); and the
+# incremental cache in `incremental/<crate>-<hash>`. All of them are
+# removed, by the exact package and crate names of this workspace.
+#
+# Which directory under registry/src is this registry's is not computed
+# (cargo derives its name from a hash of the registry's path): before cargo
+# runs, the names already there are written to `registry-src-before` in the
+# verification directory. A directory not in that list that holds nothing
+# but this workspace's packages (any version) is this script's own when
+# each of them carries the same Cargo.toml as the package this verification
+# directory packed at that version; one that does not is unexplained. The
+# list is replaced only when no unexplained directory is left, so a run
+# that was killed, at any version, is cleaned by a later one.
+registry_src_root() {
+  printf '%s/registry/src' "${CARGO_HOME:-${HOME}/.cargo}"
+}
+
+# The workspace's package names and crate names, one per line in
+# ${work}/packages and ${work}/crates, from the metadata `prepare` read.
+NAMES_READY=0
+workspace_names() {
+  [ "${NAMES_READY}" = 1 ] && return 0
+  py - "${META}" "${work}/packages" "${work}/crates" <<'PY' || die "the workspace package names could not be read"
+import json, sys
+meta = json.load(open(sys.argv[1], encoding="utf-8"))
+members = set(meta.get("workspace_members", []))
+packages, crates = set(), set()
+for p in meta.get("packages", []):
+    if p["id"] not in members:
+        continue
+    packages.add(p["name"])
+    for t in p.get("targets", []):
+        if set(t.get("kind", [])) & {"lib", "rlib", "bin", "proc-macro"}:
+            crates.add(t["name"].replace("-", "_"))
+for path, names in ((sys.argv[2], packages), (sys.argv[3], crates)):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("".join(n + "\n" for n in sorted(names)))
+PY
+  NAMES_READY=1
+}
+
+# Prints `own <dir>` or `unexplained <dir>` for each directory under
+# registry/src that is not in the list and holds only this workspace's
+# packages.
+classify_registry_sources() {
+  local before="${VERIFY_DIR}/registry-src-before" src dir entry name pkg version mine verdict
+  [ -f "${before}" ] || return 0
+  src="$(registry_src_root)"
+  [ -d "${src}" ] || return 0
+  workspace_names
+  for dir in "${src}"/*/; do
+    [ -d "${dir}" ] || continue
+    dir="${dir%/}"
+    if grep -qxF -- "$(basename "${dir}")" "${before}"; then continue; fi
+    verdict=own
+    for entry in "${dir}"/*; do
+      if [ ! -e "${entry}" ]; then verdict=skip; break; fi
+      name="$(basename "${entry}")"
+      mine=0
+      while IFS= read -r pkg; do
+        version="${name#"${pkg}"-}"
+        if [ "${version}" != "${name}" ] && [ -n "${version}" ] && [ "${version#[0-9]}" != "${version}" ]; then
+          mine=1
+          break
+        fi
+      done <"${work}/packages"
+      if [ "${mine}" = 0 ]; then verdict=skip; break; fi
+      if ! cmp -s "${entry}/Cargo.toml" "${VERIFY_DIR}/package/${name}/Cargo.toml"; then
+        verdict=unexplained
+      fi
+    done
+    if [ "${verdict}" != skip ]; then printf '%s %s\n' "${verdict}" "${dir}"; fi
+  done
+  return 0
+}
+
+# Removes this script's own unpacked sources; the list goes too once no
+# unexplained directory is left.
+remove_own_registry_sources() {
+  local verdict dir unexplained=0 classified="${work}/registry-src-classified"
+  # In this shell, not in a subshell: a failure stops the run and the list
+  # stays as it is.
+  workspace_names
+  classify_registry_sources >"${classified}" || die "the unpacked registry sources could not be classified"
+  while IFS=' ' read -r verdict dir; do
+    if [ "${verdict}" = own ]; then
+      rm -rf -- "${dir}"
+    else
+      unexplained=1
+      echo "crates.sh: ${dir} holds only this workspace's packages but not ones this check packed; left in place" >&2
+    fi
+  done <"${classified}"
+  if [ "${unexplained}" = 0 ]; then rm -f -- "${VERIFY_DIR}/registry-src-before"; fi
+}
+
+# Removes every build of this workspace's packages from the verification
+# directory, in both build directory layouts.
+remove_own_builds() {
+  local area pkg crate
+  workspace_names
+  while IFS= read -r area; do
+    case "$(basename "${area}")" in
+      .fingerprint)
+        while IFS= read -r pkg; do rm -rf -- "${area}/${pkg}"-*; done <"${work}/packages"
+        ;;
+      build)
+        while IFS= read -r pkg; do rm -rf -- "${area:?}/${pkg}" "${area}/${pkg}"-*; done <"${work}/packages"
+        ;;
+      deps)
+        while IFS= read -r crate; do rm -rf -- "${area}/lib${crate}"-* "${area}/${crate}"-*; done <"${work}/crates"
+        ;;
+      incremental)
+        while IFS= read -r crate; do rm -rf -- "${area}/${crate}"-*; done <"${work}/crates"
+        ;;
+    esac
+    # The artifacts cargo copies up into the profile directory itself.
+    while IFS= read -r crate; do
+      rm -f -- "$(dirname "${area}")/lib${crate}".{rlib,rmeta,so,dylib,a,d} \
+        "$(dirname "${area}")/${crate}" "$(dirname "${area}")/${crate}.d"
+    done <"${work}/crates"
+  # Never inside `package/`, where the packed sources of every crate live.
+  done < <(find "${VERIFY_DIR}" -mindepth 2 -maxdepth 3 -type d \( -name .fingerprint -o -name build -o -name deps -o -name incremental \) ! -path "${VERIFY_DIR}/package/*" -print)
+}
+
+# Leaves the verification directory with no build of this workspace's
+# packages and no unpacked sources of its registry from an earlier run, and
+# writes the names under registry/src as they are now (unless a directory
+# is still unexplained, which keeps the earlier list).
+fresh_verification() {
+  VERIFY_DIR="${TARGET_DIR}/crates-sh-verify"
+  mkdir -p "${VERIFY_DIR}"
+  remove_own_registry_sources
+  remove_own_builds
+  [ -f "${VERIFY_DIR}/registry-src-before" ] && return 0
+  local src
+  src="$(registry_src_root)"
+  if [ -d "${src}" ]; then
+    (cd "${src}" && for d in */; do if [ -d "${d}" ]; then printf '%s\n' "${d%/}"; fi; done) >"${VERIFY_DIR}/registry-src-before"
+  else
+    : >"${VERIFY_DIR}/registry-src-before"
+  fi
+}
+
 cmd_check() {
   [ "$#" = 0 ] || usage
   prepare
-  cargo package --workspace --locked --allow-dirty
+  fresh_verification
+  # The build directory too: cargo 1.91 and later may keep it apart from
+  # the target directory when the environment configures one.
+  CARGO_BUILD_BUILD_DIR="${VERIFY_DIR}" cargo package --workspace --locked --allow-dirty --target-dir "${VERIFY_DIR}"
+  remove_own_registry_sources
+  # The packages go where every later step and the workflow read them.
+  mkdir -p "${TARGET_DIR}/package"
   local name file list base size sums="${TARGET_DIR}/package/SHA256SUMS"
+  for name in "${ORDER[@]}"; do
+    cp "${VERIFY_DIR}/package/${name}-${VERSION}.crate" "$(crate_file "${name}" "${VERSION}")" \
+      || die "${name}: no package at ${VERIFY_DIR}/package/${name}-${VERSION}.crate"
+  done
   for name in "${ORDER[@]}"; do
     file="$(crate_file "${name}" "${VERSION}")"
     [ -f "${file}" ] || die "${name}: no package at ${file}"

@@ -297,7 +297,9 @@ mod tests {
         assert!(front.len() < 8 * 1024);
         let started = std::time::Instant::now();
         assert_eq!(of(&front).as_deref(), Some("Survives the bomb"));
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        // Expanded, the aliases would take minutes; read as refused, far
+        // less than this bound on a machine of any speed.
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
     /// The reviewer's inputs: the document-end marker closes the front
