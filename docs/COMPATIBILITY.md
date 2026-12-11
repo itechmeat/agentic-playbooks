@@ -22,7 +22,12 @@ summarizes.
    1.0 tool accepts stays accepted: its bounds, integer widths and
    enumerated values only widen. No tool or argument object gains a
    required member. A tool served read-only stays served. New tools and
-   optional arguments may come.
+   optional arguments may come. One documented exception, added in
+   1.1.1: `profile_write` refuses an empty `skills` list while skills are
+   available in the profile's scope, or on an update of a profile that
+   grants skills, and `no_skills_reason` is absent
+   (`profile_skills_unchosen`, nothing written); the same call with
+   `no_skills_reason` set, or with skills named, is accepted.
 4. The validator codes. A code keeps its meaning and its severity. A
    retired code keeps its number (`RETIRED_CODES`, V15 and V16 among
    them) and a line of the frozen list is never removed.

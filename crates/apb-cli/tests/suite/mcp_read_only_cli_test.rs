@@ -513,6 +513,7 @@ fn a_read_only_session_changes_nothing_and_starts_nothing() {
         ("profile_list", json!({})),
         ("profile_get", json!({ "name": "main", "scope": "project" })),
         ("profile_howto", json!({})),
+        ("skills_list", json!({ "query": "review" })),
         ("connectors_list", json!({})),
         ("trust_list", json!({})),
         ("playbook_adopt_report", json!({})),

@@ -116,6 +116,8 @@ pub mod scrub;
 pub mod secret;
 pub mod server_auth;
 pub mod signed_store;
+pub mod skill_description;
+pub mod skill_rank;
 pub mod skills;
 pub mod start_key;
 pub mod stats;

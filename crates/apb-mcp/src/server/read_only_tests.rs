@@ -60,7 +60,7 @@ fn the_read_only_server_lists_exactly_the_allowlist() {
 
 /// Writes one JSON-RPC message and reads lines until the response with
 /// `id` arrives.
-async fn exchange(
+pub(super) async fn exchange(
     w: &mut (impl tokio::io::AsyncWrite + Unpin),
     r: &mut tokio::io::Lines<tokio::io::BufReader<impl tokio::io::AsyncRead + Unpin>>,
     message: serde_json::Value,

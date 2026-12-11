@@ -1728,6 +1728,7 @@ const ARG_TYPES: &[(&str, fn(Value) -> Result<(), String>)] = &[
     ("runs_list", |v| args_ok::<super::args::RunsListArgs>(v)),
     ("setup_howto", |v| args_ok::<Value>(v)),
     ("setup_plan", |v| args_ok::<super::args::SetupPlanArgs>(v)),
+    ("skills_list", |v| args_ok::<super::args::SkillsListArgs>(v)),
     ("subscriptions_set", |v| {
         args_ok::<super::args::SubscriptionsSetArgs>(v)
     }),
@@ -2933,6 +2934,11 @@ const MACHINE_CODES: &[(&str, &str, &str)] = &[
     ),
     ("mcp", "unknown_scope", "apb_mcp::tools::unknown_scope"),
     ("mcp", "unknown_format", "apb_mcp::server::run::run_report"),
+    (
+        "mcp",
+        "profile_skills_unchosen",
+        "apb_mcp::skill_choice::unchosen_refusal",
+    ),
     (
         "mcp",
         "invalid_playbook",
@@ -4443,6 +4449,7 @@ const RESULT_VARIANTS: &[(&str, &str, Producer)] = &[
     ("playbook_interview", "guide", playbook_interview_guide),
     ("playbook_howto", "howto", playbook_howto_howto),
     ("profile_list", "listed", profile_list_listed),
+    ("skills_list", "listed", skills_list_listed),
     ("profile_howto", "howto", profile_howto_howto),
     ("projects_list", "listed", projects_list_listed),
 ];
@@ -4548,6 +4555,7 @@ const DOCUMENTED_VARIANTS: &[(&str, &[&str])] = &[
     ("playbook_interview", &["guide"]),
     ("playbook_howto", &["howto"]),
     ("profile_list", &["listed"]),
+    ("skills_list", &["listed"]),
     ("profile_howto", &["howto"]),
     ("projects_list", &["listed"]),
 ];
@@ -4580,8 +4588,8 @@ fn every_documented_variant_has_a_producer() {
     }
     assert_eq!(
         DOCUMENTED_VARIANTS.len(),
-        17,
-        "the host documents name 17 tools; keep DOCUMENTED_VARIANTS in step with docs/HOST-INTEGRATION.md and the instructions"
+        18,
+        "the host documents name 18 tools; keep DOCUMENTED_VARIANTS in step with docs/HOST-INTEGRATION.md and the instructions"
     );
 }
 
@@ -7199,6 +7207,25 @@ fn profile_list_listed() -> Result<super::CallToolResult, String> {
     let out = crate::profile_tools::profile_list(root).map_err(|e| e.to_string())?;
     if out["profiles"].as_array().is_none_or(|p| p.is_empty()) {
         return Err(format!("expected the profiles, got {out}"));
+    }
+    Ok(super::to_call_tool_result(Ok(out)))
+}
+
+fn skills_list_listed() -> Result<super::CallToolResult, String> {
+    let _env = FreezeEnv::new();
+    let proj = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let root = proj.path();
+    let skill = root.join(".agents/skills/code-review");
+    fs::create_dir_all(&skill).map_err(|e| e.to_string())?;
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: code-review\ndescription: Review a diff for bugs\n---\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let out = crate::skill_choice::skills_list(root, "project", Some("review"), None)
+        .map_err(|e| e.to_string())?;
+    if out["skills"][0]["description"].as_str().is_none() {
+        return Err(format!("expected a described skill, got {out}"));
     }
     Ok(super::to_call_tool_result(Ok(out)))
 }

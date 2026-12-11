@@ -100,6 +100,8 @@ mod run_answer_test;
 mod run_lists_test;
 #[path = "suite/run_tools_test.rs"]
 mod run_tools_test;
+#[path = "suite/skill_choice_test.rs"]
+mod skill_choice_test;
 #[path = "suite/stats_tool_test.rs"]
 mod stats_tool_test;
 #[path = "suite/subplaybook_policy_test.rs"]

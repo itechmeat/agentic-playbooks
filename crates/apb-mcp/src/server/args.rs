@@ -1001,6 +1001,26 @@ pub struct ProfileListArgs {
     pub workspace: Option<String>,
 }
 
+/// The arguments of `skills_list`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct SkillsListArgs {
+    /// The scope of the profile the skills are for: "project" (default:
+    /// project skills, then global ones) or "global" (global skills only).
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// workspace_id of another workspace. None - the current one.
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// Words describing the role (its name, what it does): ranks the skills
+    /// by how well their names and descriptions match, best fit first (a
+    /// project skill before a global one of equal fit).
+    #[serde(default)]
+    pub query: Option<String>,
+    /// The most skills to return: default 20, at most 50.
+    #[serde(default)]
+    pub limit: Option<u64>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ProfileGetArgs {
     pub name: String,
@@ -1077,8 +1097,19 @@ pub struct ProfileWriteArgs {
     pub description: String,
     #[serde(default)]
     pub soul_md: String,
+    /// The skills the role is granted, by name. Empty means the role runs
+    /// with NO skills. Choose the few the role needs (typically 1 to 4)
+    /// from skills_list or the skill_candidates of an earlier answer. Each
+    /// name must exist in APB's skill directories (the project's
+    /// .agents/skills or its skills_dir, the global ~/.agents/skills); do
+    /// not guess names from your own session's skill list. Zero is valid
+    /// with no_skills_reason.
     #[serde(default)]
     pub skills: Vec<String>,
+    /// One sentence why this role needs no skills, when `skills` is empty
+    /// while skills are available. Not stored in the profile.
+    #[serde(default)]
+    pub no_skills_reason: Option<String>,
     pub agent: String,
     pub model: String,
     #[serde(default)]

@@ -6,13 +6,20 @@ APB gives the agent brief behavior rules through the MCP server's `instructions`
 
 A host consumes a fixed set of tools: `playbook_catalog`, `playbook_run`,
 `playbook_capture`, `suggestion_dismiss`, `playbook_interview`,
-`playbook_howto`, `profile_list`, `profile_howto`, `projects_list`,
+`playbook_howto`, `profile_list`, `profile_howto`, `skills_list`, `projects_list`,
 `run_wait`, `run_status`, `supervisor_wait_event`, `review_decide`,
 `run_answer`, `run_resume`, `run_task_submit` and `decision_ask`. Their
 arguments and the keys of each documented result variant are frozen: a
 1.0 host keeps calling them unchanged across the whole 1.x line, with the
 bounds of accepted inputs only widening. What this promise covers and
 what it does not is stated in `docs/COMPATIBILITY.md`.
+
+A host that authors a profile calls `skills_list` before `profile_write`
+and passes the few skills the role needs: APB binds only skills under the
+project's `.agents/skills` (or its `skills_dir`) and the global
+`~/.agents/skills`, never the host's own session skills. `skills_list`
+joined this set after 1.0; its keys are frozen from the release that adds
+it.
 
 ## Support for server instructions
 

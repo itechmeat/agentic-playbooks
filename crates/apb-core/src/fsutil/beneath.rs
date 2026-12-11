@@ -447,8 +447,22 @@ impl Beneath {
 
     /// Reads the regular file at `rel`, at most `cap` bytes.
     pub fn read_regular_capped(&self, rel: &str, cap: u64) -> io::Result<CappedRead> {
+        self.read_regular(rel, cap, false)
+    }
+
+    /// Reads the first `cap` bytes of the regular file at `rel` (all of
+    /// it when shorter): a larger file is read up to the cap, never
+    /// refused for its size. Every other refusal of
+    /// [`Beneath::read_regular_capped`] holds.
+    pub fn read_regular_head(&self, rel: &str, cap: u64) -> io::Result<CappedRead> {
+        self.read_regular(rel, cap, true)
+    }
+
+    /// The read of [`Beneath::read_regular_capped`], or of its head only.
+    fn read_regular(&self, rel: &str, cap: u64, head: bool) -> io::Result<CappedRead> {
         use std::io::Read as _;
         use std::os::fd::AsFd;
+        let size_cap = if head { u64::MAX } else { cap };
         let (parents, leaf) = split_leaf(rel)?;
         let dir = match self.walk(&parents) {
             Ok(fd) => fd,
@@ -470,7 +484,7 @@ impl Beneath {
             }
             Err(e) => return Err(e),
         };
-        if let Some(refusal) = refusal_of(&seen, cap) {
+        if let Some(refusal) = refusal_of(&seen, size_cap) {
             return Ok(CappedRead::Refused(refusal));
         }
         #[cfg(test)]
@@ -492,7 +506,7 @@ impl Beneath {
         };
         // The entry may have been swapped between the look and the open.
         let opened = sys::fstat(fd.as_fd())?;
-        if let Some(refusal) = refusal_of(&opened, cap) {
+        if let Some(refusal) = refusal_of(&opened, size_cap) {
             return Ok(CappedRead::Refused(refusal));
         }
         if !sys::same_file(&seen, &opened) {
@@ -502,6 +516,9 @@ impl Beneath {
         std::fs::File::from(fd)
             .take(cap.saturating_add(1))
             .read_to_end(&mut bytes)?;
+        if head {
+            bytes.truncate(usize::try_from(cap).unwrap_or(usize::MAX));
+        }
         Ok(finish_read(bytes, cap))
     }
 
@@ -1022,6 +1039,19 @@ impl Beneath {
 
     /// Reads the regular file at `rel`, at most `cap` bytes.
     pub fn read_regular_capped(&self, rel: &str, cap: u64) -> io::Result<CappedRead> {
+        self.read_regular(rel, cap, false)
+    }
+
+    /// Reads the first `cap` bytes of the regular file at `rel` (all of
+    /// it when shorter): a larger file is read up to the cap, never
+    /// refused for its size. Every other refusal of
+    /// [`Beneath::read_regular_capped`] holds.
+    pub fn read_regular_head(&self, rel: &str, cap: u64) -> io::Result<CappedRead> {
+        self.read_regular(rel, cap, true)
+    }
+
+    /// The read of [`Beneath::read_regular_capped`], or of its head only.
+    fn read_regular(&self, rel: &str, cap: u64, head: bool) -> io::Result<CappedRead> {
         use std::io::Read as _;
         let segs = segments(rel)?;
         // A link at a parent component is named as that component; a link
@@ -1047,7 +1077,7 @@ impl Beneath {
         if !meta.is_file() {
             return Ok(CappedRead::Refused(ReadRefusal::NotRegular));
         }
-        if meta.len() > cap {
+        if !head && meta.len() > cap {
             return Ok(CappedRead::Refused(ReadRefusal::TooLarge {
                 size: meta.len(),
             }));
@@ -1056,6 +1086,9 @@ impl Beneath {
         std::fs::File::open(&path)?
             .take(cap.saturating_add(1))
             .read_to_end(&mut bytes)?;
+        if head {
+            bytes.truncate(usize::try_from(cap).unwrap_or(usize::MAX));
+        }
         Ok(finish_read(bytes, cap))
     }
 
@@ -1550,6 +1583,49 @@ pub(crate) mod tests {
 
     fn plant_after_look(swap: impl FnOnce() + 'static) {
         AFTER_LOOK.with(|b| *b.borrow_mut() = Some(Box::new(swap)));
+    }
+
+    /// A head read takes the first bytes of a file larger than the cap,
+    /// where the capped read refuses it; a short file is read whole.
+    #[test]
+    fn a_head_read_takes_the_first_bytes_of_a_larger_file() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("big.md"), b"0123456789").unwrap();
+        std::fs::write(t.path().join("small.md"), b"abc").unwrap();
+        let b = Beneath::open(t.path()).unwrap();
+        assert!(matches!(
+            b.read_regular_capped("big.md", 4).unwrap(),
+            CappedRead::Refused(ReadRefusal::TooLarge { size: 10 })
+        ));
+        match b.read_regular_head("big.md", 4).unwrap() {
+            CappedRead::Read { bytes, .. } => assert_eq!(bytes, b"0123"),
+            other => panic!("{other:?}"),
+        }
+        match b.read_regular_head("small.md", 4).unwrap() {
+            CappedRead::Read { bytes, .. } => assert_eq!(bytes, b"abc"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A head read keeps every other refusal: a link at a parent
+    /// component, a hard-linked file.
+    #[test]
+    fn a_head_read_refuses_a_parent_link_and_a_hard_link() {
+        let t = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("SKILL.md"), b"outside").unwrap();
+        std::os::unix::fs::symlink(outside.path(), t.path().join("skill")).unwrap();
+        std::fs::write(t.path().join("one.md"), b"one").unwrap();
+        std::fs::hard_link(t.path().join("one.md"), t.path().join("two.md")).unwrap();
+        let b = Beneath::open(t.path()).unwrap();
+        assert!(matches!(
+            b.read_regular_head("skill/SKILL.md", 1024).unwrap(),
+            CappedRead::Refused(ReadRefusal::LinkAt { .. })
+        ));
+        assert!(matches!(
+            b.read_regular_head("two.md", 1024).unwrap(),
+            CappedRead::Refused(ReadRefusal::HardLink)
+        ));
     }
 
     /// A regular file with one link is looked at, then swapped for a hard

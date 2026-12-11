@@ -141,7 +141,14 @@ engine, mcp, and core <- mcp-client <- engine. Do not introduce import cycles
   profiles
   (`profile.rs` types incl. `ProfileError` and `ProfileDoc::problems`, the one
   structural check of a run start, `apb validate` and every profile write,
-  `profile_store.rs` scope resolution and bundle trust, `skills.rs`), a
+  `profile_store.rs` scope resolution and bundle trust, `skills.rs` the
+  resolution and the inventory a profile can bind (`list_available`, exactly
+  what `resolve_skill` accepts, each with its `SKILL.md` description),
+  `skill_rank.rs` the deterministic ranking of that inventory against a
+  role, best fit first, and the closest names to one that does not resolve,
+  `skill_description.rs` the line scan of a `SKILL.md` front matter for its
+  description, never the general YAML parser, the file read beneath the
+  canonical skills root), a
   profile's `process_env` (`process_env.rs`: the policy, the `allow` syntax and
   the name-only plan; `process_env/sets.rs`: the base set, each agent's own
   set living in its module), registry and versioning (`versioning/`:
@@ -324,7 +331,8 @@ one supervisor policy reader (`candidate/policy.rs`), the pure statistics
   (`trust.rs`), atomic state IO, symlinks and dir
   locks (`fsutil.rs`; `fsutil/beneath` the descriptor-relative reads and
   writes beneath one anchor: no link followed at any component, a regular
-  file with one link only, capped reads that never cut, 0700 and 0600 at
+  file with one link only, capped reads that never cut (a head read takes
+  the first bytes of a larger file, for a skill description), 0700 and 0600 at
   creation, `flock` locks closed on exec), the machine's passkey store
   (`passkey.rs`: `<config_dir>/passkeys.yaml`, 0600 and atomic through
   fsutil, the one-time enrollment code file (typed back at the terminal
@@ -977,7 +985,14 @@ one supervisor policy reader (`candidate/policy.rs`), the pure statistics
   API and the CLI); `promote/` is `playbook_make_global` (the
   plan and its blockers in `plan`, the apply in `mod`); `catalog_rank` is the
   opt-in decision-model ranking behind `playbook_catalog(query)`, asked through the engine's standalone decider
-  (`decision/standalone.rs`). `setup/` is agent-first setup (`plan` the
+  (`decision/standalone.rs`). `skill_choice` is the skill choice of a
+  profile written through MCP: `skills_list`, the `available_skills` block of
+  `profile_list`, and the checks of the MCP `profile_write`
+  (`profile_tools::profile_write_chosen`: a diagnostic refusal of a name APB
+  cannot bind, `profile_skills_unchosen` for an empty list while skills are
+  available or the updated profile grants skills, and no
+  `no_skills_reason`, a warning above six); setup, the HTTP
+  API and the dashboard write without them. `setup/` is agent-first setup (`plan` the
   read-only plan with its digest over the actions and their observed
   state, `apply` the run of exactly that plan under the setup lock,
   `remove` the undo (a replaced default given back to the person's copy),

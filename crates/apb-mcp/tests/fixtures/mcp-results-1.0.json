@@ -294,6 +294,10 @@
       "listed": {
         "is_error": false,
         "keys": [
+          "available_skills",
+          "available_skills.hint",
+          "available_skills.project",
+          "available_skills.total",
           "profiles",
           "profiles[].agent",
           "profiles[].description",
@@ -1570,6 +1574,20 @@
           "run_status",
           "stop",
           "waited_ms"
+        ]
+      }
+    },
+    "skills_list": {
+      "listed": {
+        "is_error": false,
+        "keys": [
+          "note",
+          "omitted",
+          "skills",
+          "skills[].description",
+          "skills[].name",
+          "skills[].scope",
+          "total"
         ]
       }
     },

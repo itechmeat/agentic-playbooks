@@ -3862,6 +3862,10 @@
           false,
           null
         ],
+        "no_skills_reason": [
+          "x",
+          null
+        ],
         "process_env": [
           {},
           null
@@ -3967,6 +3971,20 @@
           "name": {
             "types": [
               "string"
+            ]
+          },
+          "no_skills_reason": {
+            "union": [
+              {
+                "types": [
+                  "string"
+                ]
+              },
+              {
+                "types": [
+                  "null"
+                ]
+              }
             ]
           },
           "process_env": {
@@ -6759,6 +6777,101 @@
         ]
       },
       "read_only": "removed"
+    },
+    "skills_list": {
+      "base": {},
+      "boundaries": {
+        "limit": [
+          0,
+          18446744073709551615
+        ]
+      },
+      "examples": {
+        "limit": [
+          0,
+          null
+        ],
+        "query": [
+          "x",
+          null
+        ],
+        "scope": [
+          "x",
+          null
+        ],
+        "workspace": [
+          "x",
+          null
+        ]
+      },
+      "input": {
+        "properties": {
+          "limit": {
+            "union": [
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "types": [
+                  "integer"
+                ]
+              },
+              {
+                "minimum": 0,
+                "types": [
+                  "null"
+                ]
+              }
+            ]
+          },
+          "query": {
+            "union": [
+              {
+                "types": [
+                  "string"
+                ]
+              },
+              {
+                "types": [
+                  "null"
+                ]
+              }
+            ]
+          },
+          "scope": {
+            "union": [
+              {
+                "types": [
+                  "string"
+                ]
+              },
+              {
+                "types": [
+                  "null"
+                ]
+              }
+            ]
+          },
+          "workspace": {
+            "union": [
+              {
+                "types": [
+                  "string"
+                ]
+              },
+              {
+                "types": [
+                  "null"
+                ]
+              }
+            ]
+          }
+        },
+        "required": [],
+        "types": [
+          "object"
+        ]
+      },
+      "read_only": "full"
     },
     "subscriptions_set": {
       "base": {},

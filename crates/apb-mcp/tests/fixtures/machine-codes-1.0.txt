@@ -146,6 +146,7 @@ mcp plan_replayed
 mcp plan_stale
 mcp playbook_store_missing
 mcp playbook_unloadable
+mcp profile_skills_unchosen
 mcp prompt_override_with_deferred_retry
 mcp rate_limited
 mcp read_only
