@@ -178,8 +178,9 @@ fn an_empty_skill_list_while_skills_exist_is_refused_with_candidates() {
     )
     .unwrap();
     assert_eq!(out["policy"], "profile_skills_unchosen", "{out}");
-    // Nothing was written.
+    // Nothing was written, and the profile's lock went with the refusal.
     assert!(!s.root().join(".apb/profiles/reviewer").exists());
+    assert!(!s.root().join(".apb/profiles/reviewer.lock").exists());
     let detail = out["detail"].as_str().unwrap();
     for part in [
         "NO skills",
@@ -730,4 +731,61 @@ fn read_only_serves_skills_list_and_removes_profile_write() {
     use apb_mcp::server::read_only::{READ_ONLY, REMOVED_IN_READ_ONLY, ReadOnlyUse};
     assert!(READ_ONLY.contains(&("skills_list", ReadOnlyUse::Full)));
     assert!(REMOVED_IN_READ_ONLY.contains(&"profile_write"));
+}
+
+/// A skills directory that exists but cannot be listed is reported, not
+/// taken for an empty one: `skills_list` warns, and an empty list is
+/// refused, while a name under it still binds.
+#[cfg(unix)]
+#[test]
+fn an_unlistable_skills_directory_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = sandbox();
+    s.project_skill("deploy", "Ship the service");
+    let dir = s.root().join(".agents/skills");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o111)).unwrap();
+    let restore = || fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    if fs::read_dir(&dir).is_ok() {
+        // Running as root: every directory lists.
+        restore();
+        return;
+    }
+    let listed = apb_mcp::skill_choice::skills_list(s.root(), "project", None, None);
+    let refused = profile_tools::profile_write_chosen(s.root(), request("p", "role", &[]), None);
+    let bound =
+        profile_tools::profile_write_chosen(s.root(), request("q", "role", &["deploy"]), None);
+    restore();
+
+    let listed = listed.unwrap();
+    assert_eq!(listed["total"], 0, "{listed}");
+    let warning = listed["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("could not be listed"), "{listed}");
+    assert!(warning.contains(".agents/skills"), "{listed}");
+
+    let refused = refused.unwrap();
+    assert_eq!(refused["policy"], "profile_skills_unchosen", "{refused}");
+    let detail = refused["detail"].as_str().unwrap();
+    assert!(detail.contains("could not be listed"), "{detail}");
+    assert!(detail.contains("no_skills_reason"), "{detail}");
+
+    assert!(bound.unwrap()["profile_digest"].is_string());
+}
+
+/// Stored duplicates fill one candidate slot each name, and count nothing
+/// as omitted; `current_skills` keeps what is stored.
+#[test]
+fn duplicate_stored_skills_are_one_candidate() {
+    let s = sandbox();
+    s.project_skill("review", "Review a diff");
+    s.project_skill("deploy", "Ship the service");
+    let current = vec!["review".to_string(); 13];
+    let out =
+        apb_mcp::skill_choice::unchosen_refusal(s.root(), "project", "role", &current, 0, None)
+            .unwrap();
+    assert_eq!(
+        names(&out["skill_candidates"]["skills"]),
+        ["review", "deploy"]
+    );
+    assert_eq!(out["skill_candidates"]["omitted"], 0);
+    assert_eq!(out["current_skills"].as_array().unwrap().len(), 13);
 }

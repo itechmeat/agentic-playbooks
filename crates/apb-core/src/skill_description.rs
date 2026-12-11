@@ -83,17 +83,40 @@ fn without_properties(mut value: &str) -> &str {
     value
 }
 
+/// The character of a `\x`, `\u` or `\U` escape: `digits` hex digits
+/// read from `chars`, a control character read as a space; None for a
+/// digit that is not hex or a code that is no character.
+fn hex_escape(chars: &mut impl Iterator<Item = char>, digits: usize) -> Option<char> {
+    let mut code = 0u32;
+    for _ in 0..digits {
+        code = code * 16 + chars.next()?.to_digit(16)?;
+    }
+    let c = char::from_u32(code)?;
+    Some(if c.is_control() { ' ' } else { c })
+}
+
 /// A quoted scalar that opens with `quote` at the start of `text`, up to
-/// its closing quote; None when it never closes. A double-quoted one
-/// takes backslash escapes, a single-quoted one a doubled quote.
+/// its closing quote; None when it never closes or holds an escape YAML
+/// does not define. A double-quoted one takes YAML's backslash escapes: the
+/// hex and unicode ones decode (a control character reads as a space), the
+/// named ones read as a space, `\"`, `\\`, `\/`, `\ ` and an escaped tab
+/// as themselves, and an escaped line break joins the lines with nothing.
+/// A single-quoted one takes a doubled quote.
 fn quoted(text: &str, quote: char) -> Option<String> {
     let mut out = String::new();
     let mut chars = text.chars().skip(1);
     while let Some(c) = chars.next() {
         match c {
             '\\' if quote == '"' => match chars.next()? {
-                'n' | 't' | 'r' => out.push(' '),
-                other => out.push(other),
+                '\n' => {}
+                'x' => out.push(hex_escape(&mut chars, 2)?),
+                'u' => out.push(hex_escape(&mut chars, 4)?),
+                'U' => out.push(hex_escape(&mut chars, 8)?),
+                'n' | 't' | 'r' | '0' | 'a' | 'b' | 'e' | 'f' | 'v' | 'N' | '_' | 'L' | 'P' => {
+                    out.push(' ')
+                }
+                literal @ ('"' | '\\' | '/' | ' ' | '\t') => out.push(literal),
+                _ => return None,
             },
             c if c == quote => {
                 if quote == '\'' && chars.clone().next() == Some('\'') {
@@ -141,25 +164,38 @@ fn description_line<'a>(front: &[&'a str]) -> Option<(usize, &'a str)> {
 pub(crate) fn description_of(head: &str) -> Option<String> {
     let front = front_matter(head)?;
     let (at, first) = description_line(&front)?;
-    let more = continuation(&front[at + 1..]);
-    // The key line without its anchor, tag or comment; when nothing is
-    // left, the value starts on the first later line that is not blank or
-    // a comment.
-    let first = plain_or_marked(without_properties(plain_or_marked(first)));
-    let (first, more) = if first.is_empty() {
-        let start = more.iter().position(|l| !plain_or_marked(l).is_empty())?;
-        (
-            without_properties(more[start].trim()),
-            more[start + 1..].to_vec(),
-        )
+    let rest = &front[at + 1..];
+    // The key line without its anchor or tag, its end kept for a quoted
+    // value; when only a comment or nothing is left, the value starts on the
+    // first later line that is not blank, a comment or a lone anchor or tag
+    // (at any column), and must be indented to belong to the key.
+    let first = without_properties(first.trim_start());
+    let (first, more) = if plain_or_marked(first).is_empty() {
+        let mut start = 0;
+        loop {
+            let line = *rest.get(start)?;
+            start += 1;
+            if plain_or_marked(line).is_empty() {
+                continue;
+            }
+            if !line.starts_with([' ', '\t']) {
+                return None;
+            }
+            let value = without_properties(line.trim_start());
+            if !plain_or_marked(value).is_empty() {
+                break (value, continuation(&rest[start..]));
+            }
+        }
     } else {
-        (first, more)
+        (first, continuation(rest))
     };
     let text = if first.starts_with('*') {
         return None;
     } else if first.starts_with(['"', '\'']) {
+        // Only the indentation of a continuation line goes: an escaped space
+        // at a line end stays a space.
         let whole = std::iter::once(first)
-            .chain(more.iter().map(|l| l.trim()))
+            .chain(more.iter().map(|l| l.trim_start()))
             .collect::<Vec<_>>()
             .join("\n");
         quoted(&whole, first.chars().next()?)?
@@ -318,9 +354,60 @@ mod tests {
                 "---\ndescription: !!str\n  >-\n    Hello\n---\n",
                 Some("Hello"),
             ),
+            // Blank lines and a comment at the first column before a value
+            // on a later line; a `#` inside quoted or block text stays text.
+            (
+                "---\ndescription:\n# annotation\n  \"Review code\"\n---\n",
+                Some("Review code"),
+            ),
+            (
+                "---\ndescription:\n\n# annotation\n\n  >\n    Has # inside\n---\n",
+                Some("Has # inside"),
+            ),
+            ("---\ndescription:\n# annotation\nname: x\n---\n", None),
+            // A line holding only a tag or an anchor before the value.
+            (
+                "---\ndescription:\n  !!str\n  >\n    Has # inside\n---\n",
+                Some("Has # inside"),
+            ),
+            ("---\ndescription:\n  &d\n  *alias\n---\n", None),
         ];
         for (head, want) in cases {
             assert_eq!(description_of(head).as_deref(), *want, "{head:?}");
+        }
+    }
+
+    /// Double-quoted escapes: hex and unicode escapes decode (a control
+    /// character reads as a space), an escaped line break joins the lines
+    /// with nothing, `\"` and `\\` stay; a bad escape gives no description.
+    #[test]
+    fn double_quoted_escapes_decode() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("description: \"Review code\"\n", Some("Review code")),
+            ("description: \"caf\\xE9\"\n", Some("caf\u{e9}")),
+            ("description: \"\\u00e9t\\u00e9\"\n", Some("\u{e9}t\u{e9}")),
+            (
+                "description: \"smile \\U0001F600\"\n",
+                Some("smile \u{1f600}"),
+            ),
+            ("description: \"a\\x07b\"\n", Some("a b")),
+            ("description: \"foo\\\n  bar\"\n", Some("foobar")),
+            (
+                "description: \"say \\\"hi\\\" \\\\ done\"\n",
+                Some("say \"hi\" \\ done"),
+            ),
+            ("description: \"bad \\xZZ\"\n", None),
+            ("description: \"bad \\uD800\"\n", None),
+            // An escaped space before the line end stays a space.
+            ("description: \"foo\\ \n  bar\"\n", Some("foo bar")),
+            ("description: \"a\n  foo\\ \n  bar\"\n", Some("a foo bar")),
+            // An escape YAML does not define gives none; the literal ones stay.
+            ("description: \"bad \\q\"\n", None),
+            ("description: \"a\\/b\\ c\"\n", Some("a/b c")),
+        ];
+        for (front, want) in cases {
+            let head = format!("---\n{front}---\n");
+            assert_eq!(description_of(&head).as_deref(), *want, "{front:?}");
         }
     }
 }

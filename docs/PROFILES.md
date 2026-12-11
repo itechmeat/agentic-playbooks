@@ -60,8 +60,7 @@ With `minimal`, a claude or claude-code executor is launched with:
   empty `hooks` does not remove the project's own hooks: those still run, see
   GUARDRAILS.md "Host agent settings");
 - `--setting-sources project,local`: the user's settings (and their hooks),
-  `CLAUDE.md`, skills and agents stay out, while the project's own `CLAUDE.md`,
-  `.claude/skills` and `.claude/settings.json` hooks still load;
+  `CLAUDE.md`, skills and agents stay out, while the project's own `CLAUDE.md`, `.claude/skills` (on a node without isolation; an isolated node sees only the profile's skills there) and `.claude/settings.json` hooks still load;
 - `--strict-mcp-config`: only the MCP servers apb passes itself (the `ask_user`
   server of a live interactive node);
 - `--add-dir <run>/agent-skills/bundle-<digest>` when the profile declares
@@ -319,27 +318,28 @@ project profile resolves project then global.
 
 ### Choosing skills
 
-A profile's `skills` are the only skills its role is granted: an empty
-list grants none. When you author a profile, call `skills_list` (MCP) and
+APB binds and snapshots only the skills a profile names in `skills`: an
+empty list binds none (on a node without isolation a claude executor still loads the project's own `.claude/skills`; an isolated node sees only the profile's skills). When you author a profile, call `skills_list` (MCP) and
 choose the few the role needs, usually one to four; each one is copied
 into every run's snapshot and hashes into the bundle digest. APB resolves
-skills only from the project's `.agents/skills` (or the `skills_dir` of
-`.apb/config.yaml`) and the global `~/.agents/skills`. A skill that lives
-only under `.claude/skills`, `~/.claude/skills` or in a plugin is not
-bindable until its directory is moved or copied into the matching
-`.agents/skills`; a link from `.claude/skills/<name>` back to it keeps the
-agent's own view. A link from `.agents/skills` into `.claude/skills`
-leads out of the skills root and is refused. MCP `profile_write`
-refuses an empty list while skills are available, or on an update of a
-profile that grants skills,
-(`profile_skills_unchosen`, with ranked candidates) unless
-`no_skills_reason` says why the role needs none.
+skills only from the project skills directory (`.agents/skills`, or
+`skills_dir` of `.apb/config.yaml` when set) and the global
+`~/.agents/skills`. A skill that lives only under `.claude/skills`,
+`~/.claude/skills` or in a plugin is not bindable until its directory is
+moved or copied into the matching one of those; a link from
+`.claude/skills/<name>` back to it keeps the agent's own view. APB refuses a skill link whose target leaves the skills root, such as a link from the skills directory into `.claude/skills`. MCP `profile_write` refuses an empty list while skills are
+available or a skills directory cannot be listed, or on an update of a
+profile that grants skills (`profile_skills_unchosen`, with ranked
+candidates), unless `no_skills_reason` says why the role needs none.
 `skills_list` lists exactly what resolution accepts: a linked skill
 directory counts only when it resolves strictly inside its skills root,
-and each entry carries the one-line `description` of its `SKILL.md` front
-matter. While a `skills_dir` of `.apb/config.yaml` that leads out of the
+and an entry carries the one-line `description` of its `SKILL.md` front
+matter when it has one. While a `skills_dir` of `.apb/config.yaml` that leads out of the
 repository is refused, no skill of a project profile resolves: the list
-is empty and its `warning` names the refusal.
+is empty and its `warning` names the refusal. A skills directory that
+exists but cannot be listed is named in the `warning` too: its skills are
+not shown, though a name under it may still bind, and MCP `profile_write`
+refuses an empty list while one cannot be listed.
 `profile_list` adds `available_skills` (the count and the project skill
 names). A name `profile_write` cannot bind is refused with where APB
 looked, whether it exists under a `.claude/skills` directory, and the

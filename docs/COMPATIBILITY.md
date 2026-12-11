@@ -24,8 +24,9 @@ summarizes.
    required member. A tool served read-only stays served. New tools and
    optional arguments may come. One documented exception, added in
    1.1.1: `profile_write` refuses an empty `skills` list while skills are
-   available in the profile's scope, or on an update of a profile that
-   grants skills, and `no_skills_reason` is absent
+   available in the profile's scope or a skills directory cannot be
+   listed, or on an update of a profile that grants skills, and
+   `no_skills_reason` is absent
    (`profile_skills_unchosen`, nothing written); the same call with
    `no_skills_reason` set, or with skills named, is accepted.
 4. The validator codes. A code keeps its meaning and its severity. A

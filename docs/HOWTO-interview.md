@@ -95,7 +95,8 @@ and play back again. Only after the yes do you assemble the playbook.
    grant the few skills the role needs, usually one to four, by the names
    it gives; a role that needs none is written with `no_skills_reason`.
    A skill only under `.claude/skills` binds once its directory is moved
-   or copied into `.agents/skills`.
+   or copied into the project skills directory (`.agents/skills`, or
+   `skills_dir` of `.apb/config.yaml` when set).
 2. Create the draft with `playbook_create`. Machine fields (ids, trigger,
    effects) are English; display names and descriptions follow the user's
    language. Include the `goal` field from block 4.
