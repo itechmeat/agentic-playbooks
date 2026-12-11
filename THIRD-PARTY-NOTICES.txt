@@ -2083,7 +2083,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 
 Used by:
-  lettre 0.11.25 https://github.com/lettre/lettre
+  lettre 0.11.26 https://github.com/lettre/lettre
 
 Copyright (c) 2014-2024 Alexis Mousset <contact@amousset.me>
 Copyright (c) 2019-2025 Paolo Barbolini <paolo@paolo565.org>
@@ -3382,7 +3382,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 
 Used by:
-  ecdsa 0.17.0 https://github.com/RustCrypto/signatures
+  ecdsa 0.17.1 https://github.com/RustCrypto/signatures
   ed25519 3.0.0 https://github.com/RustCrypto/signatures
   rfc6979 0.6.0 https://github.com/RustCrypto/signatures
   signature 3.0.0 https://github.com/RustCrypto/traits
@@ -5106,7 +5106,7 @@ SOFTWARE.
 MIT License (MIT)
 
 Used by:
-  email-encoding 0.4.3 https://github.com/lettre/email-encoding
+  email-encoding 0.4.4 https://github.com/lettre/email-encoding
 
 MIT License
 
@@ -5652,9 +5652,9 @@ Used by:
   ref-cast 1.0.25 https://github.com/dtolnay/ref-cast
   rustix 1.1.4 https://github.com/bytecodealliance/rustix
   semver 1.0.28 https://github.com/dtolnay/semver
-  serde 1.0.229 https://github.com/serde-rs/serde
-  serde_core 1.0.229 https://github.com/serde-rs/serde
-  serde_derive 1.0.229 https://github.com/serde-rs/serde
+  serde 1.0.230 https://github.com/serde-rs/serde
+  serde_core 1.0.230 https://github.com/serde-rs/serde
+  serde_derive 1.0.230 https://github.com/serde-rs/serde
   serde_derive_internals 0.30.0 https://github.com/serde-rs/serde
   serde_json 1.0.157 https://github.com/serde-rs/json
   serde_path_to_error 0.1.20 https://github.com/dtolnay/path-to-error
@@ -7063,7 +7063,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 --------------------------------------------------------------------------------
-@lucide/svelte 1.87.0
+@lucide/svelte 1.88.0
 License: ISC
 Source: https://github.com/lucide-icons/lucide
 
@@ -7220,7 +7220,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 --------------------------------------------------------------------------------
-bits-ui 2.23.0
+bits-ui 2.24.0
 License: MIT
 Source: https://github.com/huntabyte/bits-ui
 

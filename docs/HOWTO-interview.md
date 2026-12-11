@@ -90,7 +90,12 @@ and play back again. Only after the yes do you assemble the playbook.
 ## Assembling the draft
 
 1. Reuse profiles: call `profile_list` and pick fitting ones. Create a new
-   profile through the existing profile flow only if none fits.
+   profile through the existing profile flow only if none fits. For a new
+   profile, call `skills_list` (with a `query` describing the role) and
+   grant the few skills the role needs, usually one to four, by the names
+   it gives; a role that needs none is written with `no_skills_reason`.
+   A skill only under `.claude/skills` binds once its directory is moved
+   or copied into `.agents/skills`.
 2. Create the draft with `playbook_create`. Machine fields (ids, trigger,
    effects) are English; display names and descriptions follow the user's
    language. Include the `goal` field from block 4.

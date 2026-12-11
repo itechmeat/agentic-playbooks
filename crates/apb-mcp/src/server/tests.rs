@@ -202,6 +202,7 @@ fn tool_router_registers_all_read_run_write_and_supervisor_tools() {
         "run_scenario_capture",
         "trigger_list",
         "trigger_test",
+        "skills_list",
     ];
     for name in expected {
         assert!(
@@ -3195,5 +3196,104 @@ async fn playbook_run_refuses_a_param_that_does_not_match_its_pattern() {
     assert!(
         runs_in(dir.path()).is_empty(),
         "a refused start wrote a run"
+    );
+}
+
+/// Through the real MCP dispatch: an empty skills list while skills exist
+/// is refused as a non-error payload with `policy` and no write answer
+/// (`profile_digest`, `trusted`), and `no_skills_reason` reaches the
+/// write, which then goes through.
+#[tokio::test]
+async fn profile_write_refuses_an_unchosen_skill_list_through_the_router() {
+    use tokio::io::AsyncBufReadExt;
+    let _l = CROSS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let named = |prefix: &str| tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+    let (project, home, cfg) = (
+        named("apb-router-skills-project-"),
+        named("apb-router-skills-home-"),
+        named("apb-router-skills-cfg-"),
+    );
+    let previous = (std::env::var_os("HOME"), std::env::var_os("APB_CONFIG_DIR"));
+    unsafe {
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("APB_CONFIG_DIR", cfg.path());
+    }
+    apb_core::registry::init_project(project.path()).unwrap();
+    let skill = project.path().join(".agents/skills/code-review");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\ndescription: Review a diff\n---\n",
+    )
+    .unwrap();
+
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let service = WfMcp::new(project.path().to_path_buf());
+    let served = tokio::spawn(async move {
+        let running = service.serve(server_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    let (client_r, mut client_w) = tokio::io::split(client_io);
+    let mut lines = tokio::io::BufReader::new(client_r).lines();
+    let exchange = super::read_only_tests::exchange;
+    let init = serde_json::json!({
+        "jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": { "protocolVersion": "2024-11-05", "capabilities": {},
+                    "clientInfo": { "name": "t", "version": "0" } }
+    });
+    assert!(exchange(&mut client_w, &mut lines, init).await.is_some());
+    let initialized =
+        serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    exchange(&mut client_w, &mut lines, initialized).await;
+
+    let mut payloads = Vec::new();
+    for (id, reason) in [(1, None), (2, Some("The role only reads the task."))] {
+        let mut arguments = serde_json::json!({
+            "name": "reader", "agent": "claude", "model": "haiku", "soul_md": "You read."
+        });
+        if let Some(reason) = reason {
+            arguments["no_skills_reason"] = serde_json::json!(reason);
+        }
+        let call = serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": "profile_write", "arguments": arguments }
+        });
+        let answer = exchange(&mut client_w, &mut lines, call).await.unwrap();
+        assert_eq!(
+            answer["result"]["isError"],
+            serde_json::json!(false),
+            "{answer}"
+        );
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        payloads.push(serde_json::from_str::<serde_json::Value>(text).unwrap());
+    }
+    served.abort();
+    unsafe {
+        match previous.0 {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match previous.1 {
+            Some(v) => std::env::set_var("APB_CONFIG_DIR", v),
+            None => std::env::remove_var("APB_CONFIG_DIR"),
+        }
+    }
+
+    let refused = &payloads[0];
+    assert_eq!(refused["policy"], "profile_skills_unchosen", "{refused}");
+    assert!(refused.get("profile_digest").is_none(), "{refused}");
+    assert!(refused.get("trusted").is_none(), "{refused}");
+    assert_eq!(
+        refused["skill_candidates"]["skills"][0]["name"],
+        "code-review"
+    );
+    let written = &payloads[1];
+    assert!(written.get("policy").is_none(), "{written}");
+    assert!(written["profile_digest"].as_str().is_some(), "{written}");
+    assert!(
+        project
+            .path()
+            .join(".apb/profiles/reader/profile.yaml")
+            .is_file()
     );
 }

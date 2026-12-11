@@ -513,6 +513,22 @@ nodes:
   - { id: review, type: agent_task, prompt: "review the diff", profile: { name: reviewer, scope: global } }
 ```
 
+A profile's `skills` are the only skills its role is granted: an empty
+list grants none. When you author a profile, call `skills_list` (MCP) and
+choose the few the role needs, usually one to four; each one is copied
+into every run's snapshot and hashes into the bundle digest. APB resolves
+skills only from the project's `.agents/skills` (or the `skills_dir` of
+`.apb/config.yaml`) and the global `~/.agents/skills`. A skill that lives
+only under `.claude/skills`, `~/.claude/skills` or in a plugin is not
+bindable until its directory is moved or copied into the matching
+`.agents/skills`; a link from `.claude/skills/<name>` back to it keeps the
+agent's own view. A link from `.agents/skills` into `.claude/skills`
+leads out of the skills root and is refused. MCP `profile_write`
+refuses an empty list while skills are available, or on an update of a
+profile that grants skills,
+(`profile_skills_unchosen`, with ranked candidates) unless
+`no_skills_reason` says why the role needs none.
+
 `defaults.profile` supplies a fallback for nodes without their own. Create and
 edit profiles with the `profile_*` MCP tools, `apb profile write` / `apb profile
 edit`, or the web profile API (`/api/profiles`); see PROFILES.md. Legacy

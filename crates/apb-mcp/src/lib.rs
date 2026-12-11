@@ -31,6 +31,7 @@ pub mod profile_tools;
 pub mod promote;
 pub mod server;
 pub mod setup;
+pub mod skill_choice;
 mod tool_error;
 pub mod tools;
 mod unadvertised;

@@ -48,6 +48,8 @@ pub const READ_ONLY: &[(&str, ReadOnlyUse)] = &[
     ("profile_list", ReadOnlyUse::Full),
     ("profile_get", ReadOnlyUse::Full),
     ("profile_howto", ReadOnlyUse::Full),
+    // The inventory reads skill directories and the head of each SKILL.md.
+    ("skills_list", ReadOnlyUse::Full),
     ("connectors_list", ReadOnlyUse::Full),
     ("trust_list", ReadOnlyUse::Full),
     ("runs_list", ReadOnlyUse::Full),

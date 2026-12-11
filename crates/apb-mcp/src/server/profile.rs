@@ -29,6 +29,31 @@ impl WfMcp {
     }
 
     #[tool(
+        description = "List the skills a profile can bind, with each one's scope and SKILL.md description: call it before profile_write to pick the few skills a role needs. scope: project (default; project skills, then global ones) or global. query: words describing the role, to rank the best fits first (a project skill before a global one of equal fit). limit: default 20, at most 50; total and omitted say how many exist; warning names a refused project skills_dir (no skill of a project profile resolves then, so the list is empty). APB resolves skills only from the project's .agents/skills (or its skills_dir) and the global ~/.agents/skills.",
+        annotations(read_only_hint = true)
+    )]
+    pub(crate) async fn skills_list(
+        &self,
+        Parameters(SkillsListArgs {
+            scope,
+            workspace,
+            query,
+            limit,
+        }): Parameters<SkillsListArgs>,
+    ) -> CallToolResult {
+        let root = match self.effective_root(workspace.as_deref()) {
+            Ok(r) => r,
+            Err(e) => return to_call_tool_result(Ok(e)),
+        };
+        to_call_tool_result(crate::skill_choice::skills_list(
+            &root,
+            scope.as_deref().unwrap_or("project"),
+            query.as_deref(),
+            limit,
+        ))
+    }
+
+    #[tool(
         description = "List installed connectors an agent_task node can bind (spec connectors): each with version, trust state, exposed function names, and configured account names. No account field or secret values. Read this before writing a node `connectors` binding.",
         annotations(read_only_hint = true)
     )]
@@ -77,7 +102,7 @@ impl WfMcp {
     }
 
     #[tool(
-        description = "Create or update an agent profile (agent+model+fallbacks, SOUL, skills). Update requires expected_digest (optimistic concurrency). Auto-approves the resulting bundle, except when skills the profile kept changed since it was last approved: then it returns trusted: false and skills_unapproved for the user to review. Only for the current workspace. Create a project profile a directly requested playbook needs without extra questions; ask the user before an unexpected global mutation or an initiative-driven change to a profile other playbooks use.",
+        description = "Create or update an agent profile (agent+model+fallbacks, SOUL, skills). Choose its skills first: call skills_list and pass the few the role needs (typically 1 to 4); an empty skills list means the role runs with NO skills, which is valid with no_skills_reason. Skill names must exist in APB's skill directories, not only in your own session; an unknown name is refused with where APB looked and the closest names. An empty skills list while skills are available, or on an update of a profile that grants skills now (an update replaces the whole list), is refused with policy profile_skills_unchosen, current_skills and skill_candidates; resend with skills or no_skills_reason. Update requires expected_digest (optimistic concurrency). Auto-approves the resulting bundle, except when skills the profile kept changed since it was last approved: then it returns trusted: false and skills_unapproved for the user to review. Only for the current workspace. Create a project profile a directly requested playbook needs without extra questions; ask the user before an unexpected global mutation or an initiative-driven change to a profile other playbooks use.",
         annotations(destructive_hint = true)
     )]
     pub(crate) async fn profile_write(
@@ -88,6 +113,7 @@ impl WfMcp {
             description,
             soul_md,
             skills,
+            no_skills_reason,
             agent,
             model,
             fallbacks,
@@ -132,7 +158,7 @@ impl WfMcp {
             Ok(p) => p.flatten(),
             Err(e) => return to_call_tool_result(Err(ToolError::Engine(e))),
         };
-        to_call_tool_result(crate::profile_tools::profile_write(
+        to_call_tool_result(crate::profile_tools::profile_write_chosen(
             &self.root,
             crate::profile_tools::ProfileWrite {
                 name,
@@ -149,6 +175,7 @@ impl WfMcp {
                     process_env,
                 },
             },
+            no_skills_reason.as_deref(),
         ))
     }
 

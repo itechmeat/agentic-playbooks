@@ -108,7 +108,10 @@ pub fn profile_list(root: &Path) -> Result<Value, ToolError> {
             }));
         }
     }
-    Ok(json!({ "profiles": out }))
+    Ok(json!({
+        "profiles": out,
+        "available_skills": crate::skill_choice::available_summary(root),
+    }))
 }
 
 pub fn profile_get(root: &Path, name: &str, scope: &str) -> Result<Value, ToolError> {
@@ -306,6 +309,26 @@ pub(crate) fn cloud_findings(
 
 /// Create/update a profile (CAS under a per-profile lock, spec 9.1).
 pub fn profile_write(root: &Path, req: ProfileWrite) -> Result<Value, ToolError> {
+    write_profile(root, req, None)
+}
+
+/// The skill choice the MCP entry asks of a write
+/// ([`profile_write_chosen`]): the caller's `no_skills_reason`.
+struct SkillGate<'a> {
+    no_skills_reason: Option<&'a str>,
+}
+
+/// The write behind [`profile_write`] and [`profile_write_chosen`]. With a
+/// gate, an unbindable name is refused with its diagnostic, and the skill
+/// choice is decided under the profile's lock, after the name, the scope,
+/// the existence and `expected_digest` checks and the strict parse of the
+/// stored profile, from the skills that stored profile grants.
+fn write_profile(
+    root: &Path,
+    req: ProfileWrite,
+    gate: Option<SkillGate<'_>>,
+) -> Result<Value, ToolError> {
+    let role = format!("{} {} {}", req.name, req.description, req.soul_md);
     let ProfileWrite {
         name,
         scope,
@@ -320,7 +343,10 @@ pub fn profile_write(root: &Path, req: ProfileWrite) -> Result<Value, ToolError>
     apb_core::profile::validate_profile_name(&name).map_err(ToolError::Engine)?;
     let scope_enum = parse_scope(&scope)?;
     let parent = scope_dir(root, scope_enum)?;
-    std::fs::create_dir_all(&parent).map_err(|e| ToolError::Engine(e.to_string()))?;
+    // A gated write creates nothing before its skill choice is decided.
+    if gate.is_none() {
+        std::fs::create_dir_all(&parent).map_err(|e| ToolError::Engine(e.to_string()))?;
+    }
 
     // Each model is stored in the spelling its agent's module gives it, or
     // refused, for the primary and every fallback (zcode: the canonical bare
@@ -376,6 +402,9 @@ pub fn profile_write(root: &Path, req: ProfileWrite) -> Result<Value, ToolError>
             )));
         }
     }
+    if gate.is_some() {
+        crate::skill_choice::check_bindable(root, &scope, &doc.skills)?;
+    }
     for s in &doc.skills {
         if apb_core::skills::resolve_skill(root, scope_enum, s).is_err() {
             return Err(ToolError::Engine(format!(
@@ -386,11 +415,35 @@ pub fn profile_write(root: &Path, req: ProfileWrite) -> Result<Value, ToolError>
     }
 
     let dir = parent.join(&name);
+    // A gated write into a scope with no profiles directory yet: an update
+    // answers what a missing profile answers, and a create decides its
+    // skill choice before the directory and the lock are made (and again
+    // under the lock below).
+    if let Some(gate) = &gate
+        && !parent.exists()
+    {
+        if expected_digest.is_some() {
+            return Err(ToolError::Conflict("profile does not exist".into()));
+        }
+        if let Some(refusal) = crate::skill_choice::unchosen_refusal(
+            root,
+            &scope,
+            &role,
+            &[],
+            doc.skills.len(),
+            gate.no_skills_reason,
+        ) {
+            return Ok(refusal);
+        }
+        std::fs::create_dir_all(&parent).map_err(|e| ToolError::Engine(e.to_string()))?;
+    }
     // CAS under the scope directory's lock: create requires absence, update -
     // a match between expected_digest and the current content.
     let _lock = apb_core::fsutil::lock_dir(&parent, &format!("{name}.lock"))
         .map_err(|e| ToolError::Engine(e.to_string()))?;
     let exists = dir.join("profile.yaml").is_file();
+    // What the stored profile grants now: an update replaces the list.
+    let mut current: Vec<String> = Vec::new();
     match expected_digest {
         None => {
             if exists {
@@ -420,10 +473,23 @@ pub fn profile_write(root: &Path, req: ProfileWrite) -> Result<Value, ToolError>
                 ))
             })?;
             options.keep_stored(Some(&stored));
+            current = stored.skills.iter().map(|s| s.name.clone()).collect();
             // No write surface edits tiers yet (issue #165 Part 12): an
             // update keeps the stored ones.
             doc.tiers = stored.tiers;
         }
+    }
+    if let Some(gate) = &gate
+        && let Some(refusal) = crate::skill_choice::unchosen_refusal(
+            root,
+            &scope,
+            &role,
+            &current,
+            doc.skills.len(),
+            gate.no_skills_reason,
+        )
+    {
+        return Ok(refusal);
     }
     options.apply(&mut doc);
     // The structural checks a run start makes, refused here before anything
@@ -535,6 +601,24 @@ pub fn profile_write(root: &Path, req: ProfileWrite) -> Result<Value, ToolError>
             "these skills changed since the profile was last approved; review them, then run with acknowledge_untrusted: true after user confirmation"
         );
     }
+    Ok(out)
+}
+
+/// The MCP `profile_write`: the shared write with the skill choice made
+/// explicit (`crate::skill_choice`). A name APB cannot bind is refused
+/// before anything is written; so is an empty skills list, without a
+/// `no_skills_reason`, while skills are available or while the profile to
+/// update grants skills now (`profile_skills_unchosen`, with
+/// `current_skills` and ranked `skill_candidates`); more than six skills
+/// add a warning. The reason is not stored.
+pub fn profile_write_chosen(
+    root: &Path,
+    req: ProfileWrite,
+    no_skills_reason: Option<&str>,
+) -> Result<Value, ToolError> {
+    let chosen = req.skills.len();
+    let mut out = write_profile(root, req, Some(SkillGate { no_skills_reason }))?;
+    crate::skill_choice::warn_many(chosen, &mut out);
     Ok(out)
 }
 
