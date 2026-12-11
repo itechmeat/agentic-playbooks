@@ -659,6 +659,8 @@ impl Inbox {
         while crate::fsutil::lock_held(&self.dir, INBOX_LOCK, SystemTime::now())
             && std::time::Instant::now() < until
         {
+            #[cfg(test)]
+            settled_seam::saw_held();
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         self.read_events()
@@ -1015,10 +1017,42 @@ fn check_consumer(consumer: &str) -> Result<(), InboxError> {
         .map_err(|e| InboxError::Name(consumer.to_string(), e))
 }
 
+/// A signal from inside [`Inbox::read_events_settled`]'s wait, for the unit
+/// test that proves the read waits for an append in flight.
+#[cfg(test)]
+pub(crate) mod settled_seam {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SAW_HELD: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+    }
+
+    /// Runs `hook` each time a settled read on this thread found the lock
+    /// held and is about to wait; `None` removes it.
+    pub(crate) fn set(hook: Option<Box<dyn FnMut()>>) {
+        SAW_HELD.with(|h| *h.borrow_mut() = hook);
+    }
+
+    pub(super) fn saw_held() {
+        SAW_HELD.with(|h| {
+            if let Some(hook) = h.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Whether an inbox call failed only because another caller held the
+    /// account's lock: the lock's own "try again" answer, which the inbox
+    /// carries as text.
+    fn lock_busy(e: &InboxError) -> bool {
+        matches!(e, InboxError::Io(_, msg) if crate::text_lock_busy(msg))
+    }
 
     /// One inbox in a fresh temp directory. The guard keeps the directory
     /// alive for the test's duration.
@@ -1332,9 +1366,12 @@ mod tests {
                     let inbox = Inbox { dir };
                     for i in 0..25 {
                         let id = format!("w{worker}-{i}");
-                        inbox
-                            .append_typed(&id, Some("push"), &json!({ "i": i }))
-                            .expect("append");
+                        // A waiter that lost every round to the other
+                        // appender is told to try again; the test does.
+                        crate::retry_while_busy(
+                            || inbox.append_typed(&id, Some("push"), &json!({ "i": i })),
+                            lock_busy,
+                        );
                     }
                 })
             })
@@ -1358,39 +1395,44 @@ mod tests {
     }
 
     /// A delivery that waits on the store's lock is stamped when it gets
-    /// the lock, not when it asked for it: the stamp is read under the
-    /// lock, so the receipt is the moment the `seq` is assigned.
+    /// the lock, not when it asked for it: the clock is read while the
+    /// append holds the lock, so the receipt is the moment the `seq` is
+    /// assigned. Proven without timing: the clock itself finds the lock
+    /// taken (a non-blocking try answers `WouldBlock`), and its value is the
+    /// stored stamp. `append_typed` hands the same body the real clock.
     #[test]
     fn a_delivery_waiting_on_the_lock_is_stamped_when_it_gets_it() {
         let t = temp_inbox();
-        // Hold the account's lock while the delivery tries to append.
-        let held = crate::fsutil::lock_dir(&t.inbox.dir, INBOX_LOCK).expect("hold the lock");
-        let before = crate::clock::now_ms_u64();
         let dir = t.inbox.dir.clone();
-        let handle = std::thread::spawn(move || {
-            let inbox = Inbox { dir };
-            inbox
-                .append_typed("p1", Some("push"), &json!({}))
-                .expect("append")
-        });
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let released_at = crate::clock::now_ms_u64();
-        drop(held);
-        let appended = handle.join().unwrap();
+        let appended = t
+            .inbox
+            .append_at(
+                "p1",
+                &json!({}),
+                Some("push"),
+                &Retention::default(),
+                DEDUPE_RETENTION_MS,
+                DEDUPE_MAX_ENTRIES,
+                move || {
+                    let held = crate::fsutil::try_lock_dir(&dir, INBOX_LOCK);
+                    assert_eq!(
+                        held.map(drop).map_err(|e| e.kind()),
+                        Err(std::io::ErrorKind::WouldBlock),
+                        "the clock is read only while the append holds the lock"
+                    );
+                    4_242
+                },
+            )
+            .expect("append");
         assert!(
             matches!(appended, Appended::Stored(1)),
-            "the waiting delivery stored event 1: {appended:?}"
+            "the delivery stored event 1: {appended:?}"
         );
         let events = t.inbox.read_events().unwrap();
         assert_eq!(events.len(), 1);
-        assert!(
-            events[0].received_at >= released_at,
-            "stamped at or after the release ({} < {released_at})",
-            events[0].received_at
-        );
-        assert!(
-            events[0].received_at >= before,
-            "stamped at or after the append started"
+        assert_eq!(
+            events[0].received_at, 4_242,
+            "stamped with the clock read under the lock"
         );
     }
 
@@ -1405,12 +1447,25 @@ mod tests {
         // An append in flight: the lock is held and its line not yet written.
         let held = crate::fsutil::lock_dir(&t.inbox.dir, INBOX_LOCK).expect("hold the lock");
         let dir = t.inbox.dir.clone();
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
-            Inbox { dir }
-                .read_events_settled(std::time::Duration::from_secs(10))
-                .expect("read")
+            // Says so from inside the read's wait, once it found the lock
+            // held: the append below lands while the read surely waits.
+            let mut waiting = Some(waiting_tx);
+            settled_seam::set(Some(Box::new(move || {
+                if let Some(tx) = waiting.take() {
+                    tx.send(()).unwrap();
+                }
+            })));
+            let read = Inbox { dir }
+                .read_events_settled(std::time::Duration::from_secs(30))
+                .expect("read");
+            settled_seam::set(None);
+            read
         });
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        waiting_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the read waits on the held lock");
         let mut line = serde_json::to_string(&t.inbox.read_events().unwrap()[0]).unwrap();
         line = line.replace("\"seq\":1", "\"seq\":2");
         let mut f = OpenOptions::new()

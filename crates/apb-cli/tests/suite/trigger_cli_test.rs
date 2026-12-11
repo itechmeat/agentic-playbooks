@@ -989,8 +989,10 @@ fn set_refuses_a_save_past_the_rules_read_cap() {
     let p = Project::new_registered("tcli-cap");
     let cap = apb_core::signed_store::NO_LINKS_CAP;
     // The saves up to the cap go through the same core write the command
-    // ends in, so the last good save is the file on disk.
-    let bulk = "k".repeat(512 * 1024);
+    // ends in, so the last good save is the file on disk. Two fifths of the
+    // cap each: two fit and the third is refused, in a few saves instead of
+    // many that each re-read and rewrite the growing file.
+    let bulk = "k".repeat((cap * 2 / 5) as usize);
     let mut saved = 0;
     for n in 1..40 {
         let before = fs::read(p.rules_path()).unwrap_or_default();

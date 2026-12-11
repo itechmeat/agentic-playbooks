@@ -113,6 +113,83 @@ edges:
 const MARKER: &str = "slow-branch-ran-to-completion";
 const COUNT: &str = "count-runs";
 
+/// The sleep of a slow sibling the test expects to be cancelled: far longer
+/// than any machine takes to cancel it, so only a missing cancel lets it
+/// leave its marker, and a test that ends well before it proves the cancel.
+const MUST_BE_CANCELLED: u32 = 60;
+
+/// Touched by an [`after_journal`] wait that ran out of time, so a test can
+/// tell a timed-out wait from a script that failed on purpose: both fail
+/// their node alike.
+const TIMED_OUT: &str = "wait-timed-out";
+
+/// A script prefix that waits (at most 30 s) until the run's journal holds
+/// every line fragment in `lines` (such as `"type":"node_finished","node":"b"`),
+/// so an order between branches is a condition, not a race against a sleep.
+/// On timeout it says which fragment is missing, touches [`TIMED_OUT`] and
+/// exits 97; [`run_events`] and [`resume_checked`] fail the test then.
+fn after_journal(root: &Path, lines: &[String]) -> String {
+    lines
+        .iter()
+        .map(|l| {
+            format!(
+                "i=0; until grep -qsF '{l}' '{runs}'/*/events.jsonl; do i=$((i+1)); \
+                 if [ $i -ge 600 ]; then echo 'no journal line {l} within 30 s' >&2; : > '{sentinel}'; exit 97; fi; sleep 0.05; done\n",
+                runs = root.join(".apb/runs").display(),
+                sentinel = root.join(TIMED_OUT).display(),
+            )
+        })
+        .collect()
+}
+
+/// Fails the test when a script's journal wait ran out of time.
+fn assert_no_timed_out_wait(root: &Path) {
+    assert!(
+        !root.join(TIMED_OUT).exists(),
+        "a script's journal wait timed out: the order it waited for never came"
+    );
+}
+
+/// [`resume`] followed by [`assert_no_timed_out_wait`].
+fn resume_checked(
+    root: &Path,
+    run_id: &str,
+    from: Option<&str>,
+) -> Result<apb_engine::scheduler::RunResult, apb_engine::error::EngineError> {
+    let res = resume(root, run_id, from);
+    assert_no_timed_out_wait(root);
+    res
+}
+
+/// The journal fragment of `event` for `node` (`node_started`, `node_finished`).
+fn of_node(event: &str, node: &str) -> String {
+    format!("\"type\":\"{event}\",\"node\":\"{node}\"")
+}
+
+/// The journal fragment of the edge `from -> to` taken.
+fn edge(from: &str, to: &str) -> String {
+    format!("\"type\":\"edge_traversed\",\"from\":\"{from}\",\"to\":\"{to}\"")
+}
+
+/// Replaces the script `name` of the seeded version with `body`.
+fn script(root: &Path, name: &str, body: &str) {
+    fs::write(
+        root.join(".apb/playbooks/fk/1.0.0/scripts").join(name),
+        body,
+    )
+    .unwrap();
+}
+
+/// The slow sibling's script that leaves the marker only once the journal
+/// holds `lines`: a branch that must still run when another one acts.
+fn slow_until(root: &Path, lines: &[String]) -> String {
+    format!(
+        "{}: > '{}'\necho ok\n",
+        after_journal(root, lines),
+        root.join(MARKER).display()
+    )
+}
+
 fn seed(root: &Path, yaml: &str, slow_seconds: u32) {
     init_project(root).unwrap();
     let vdir = root.join(".apb/playbooks/fk/1.0.0");
@@ -142,6 +219,7 @@ fn seed(root: &Path, yaml: &str, slow_seconds: u32) {
 
 fn run_events(root: &Path) -> (RunStatus, String, Vec<Event>) {
     let res = run(root, "fk", None, RunOptions::default()).unwrap();
+    assert_no_timed_out_wait(root);
     let events = read_all(&root.join(".apb/runs").join(&res.run_id)).unwrap();
     (res.outcome, res.run_id, events)
 }
@@ -189,7 +267,7 @@ fn fail_fast_interrupts_the_sibling_and_runs_the_failure_target_once() {
     seed(
         root,
         &fork_playbook(", fork: { on_branch_failure: fail_fast, on_failure: rejected }"),
-        5,
+        MUST_BE_CANCELLED,
     );
     let (outcome, _, events) = run_events(root);
 
@@ -221,13 +299,13 @@ fn a_resume_after_fail_fast_does_not_bring_cancelled_branches_back() {
     seed(
         root,
         &fork_playbook(", fork: { on_branch_failure: fail_fast, on_failure: rejected }"),
-        5,
+        MUST_BE_CANCELLED,
     );
     let (_, run_id, _) = run_events(root);
 
     // Nothing is left to run: the cancelled branch's `b2` and the join are
     // not pending heads, so the resume is refused as pointless.
-    let resumed = resume(root, &run_id, None);
+    let resumed = resume_checked(root, &run_id, None);
     assert!(resumed.is_err(), "resume found work: {resumed:?}");
     let events = read_all(&root.join(".apb/runs").join(&run_id)).unwrap();
     assert!(!started(&events, "j") && !started(&events, "b2"));
@@ -238,7 +316,7 @@ fn a_resume_after_fail_fast_does_not_bring_cancelled_branches_back() {
 fn cancel_siblings_follows_the_failure_edge_into_a_shared_sink() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    seed(root, SHARED_SINK, 5);
+    seed(root, SHARED_SINK, MUST_BE_CANCELLED);
     let (outcome, _, events) = run_events(root);
 
     assert_eq!(outcome, RunStatus::Failed);
@@ -324,7 +402,7 @@ fn a_fail_fast_fork_still_routes_before_the_rule() {
     seed(
         root,
         &fork_playbook(", fork: { on_branch_failure: fail_fast, on_failure: rejected }"),
-        5,
+        MUST_BE_CANCELLED,
     );
     let (outcome, _, events) = run_events(root);
 
@@ -423,7 +501,7 @@ fn fail_fast_on_the_sequential_path_cancels_the_unstarted_sibling() {
     // One slot: `a` runs alone first and `b` waits in the frontier.
     let yaml = fork_playbook(", fork: { on_branch_failure: fail_fast, on_failure: rejected }")
         .replace("nodes:", "defaults:\n  max_parallel: 1\nnodes:");
-    seed(root, &yaml, 5);
+    seed(root, &yaml, MUST_BE_CANCELLED);
     let (outcome, _, events) = run_events(root);
 
     assert_eq!(outcome, RunStatus::Failed);
@@ -434,16 +512,15 @@ fn fail_fast_on_the_sequential_path_cancels_the_unstarted_sibling() {
     assert!(!started(&events, "j") && !started(&events, "b2"));
 }
 
-/// Seeds `yaml` with extra scripts: `slowfail.sh` fails after a second, and
-/// `hold.sh` sleeps five seconds before leaving the marker.
-fn seed_with(root: &Path, yaml: &str) {
-    seed(root, yaml, 5);
-    let scripts = root.join(".apb/playbooks/fk/1.0.0/scripts");
-    fs::write(
-        scripts.join("slowfail.sh"),
-        "sleep 1\necho broken\nexit 1\n",
-    )
-    .unwrap();
+/// Seeds `yaml` with a slow sibling that must be cancelled and
+/// `slowfail.sh`, which fails once the journal holds `fail_after`.
+fn seed_with(root: &Path, yaml: &str, fail_after: &[String]) {
+    seed(root, yaml, MUST_BE_CANCELLED);
+    script(
+        root,
+        "slowfail.sh",
+        &format!("{}echo broken\nexit 1\n", after_journal(root, fail_after)),
+    );
 }
 
 /// The reviewer's rework shape: `review` can send `design` back, which made
@@ -479,7 +556,7 @@ edges:
 fn fail_fast_holds_with_a_rework_loop_into_a_head() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    seed_with(root, REWORK);
+    seed_with(root, REWORK, &[]);
     let (outcome, _, events) = run_events(root);
 
     assert_eq!(outcome, RunStatus::Failed);
@@ -522,7 +599,8 @@ edges:
 fn fail_fast_cancels_a_dead_end_only_the_sibling_reaches() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    seed_with(root, DEAD_END);
+    // `design` fails only once `notify`, the dead end, is under way.
+    seed_with(root, DEAD_END, &[of_node("node_started", "notify")]);
     let (outcome, _, events) = run_events(root);
 
     assert_eq!(outcome, RunStatus::Failed);
@@ -579,7 +657,7 @@ fn an_inner_failure_with_no_route_escalates_to_the_outer_fail_fast() {
     let yaml = nested(
         "  - { from: x1, to: xj, condition: { type: node_status, node: x1, equals: success } }\n  - { from: x2, to: x_fix, condition: { type: node_status, node: x2, equals: failure } }\n",
     );
-    seed_with(root, &yaml);
+    seed_with(root, &yaml, &[]);
     let (outcome, _, events) = run_events(root);
 
     assert_eq!(outcome, RunStatus::Failed);
@@ -605,12 +683,13 @@ fn an_inner_failure_handled_inside_leaves_the_outer_siblings_alone() {
         "  - { from: x1, to: xj, condition: { type: node_status, node: x1, equals: success } }\n  - { from: x1, to: x_fix, condition: { type: node_status, node: x1, equals: failure } }\n",
     );
     let yaml = yaml.replace("scripts/slow.sh", "scripts/hold1.sh");
-    seed_with(root, &yaml);
-    fs::write(
-        root.join(".apb/playbooks/fk/1.0.0/scripts/hold1.sh"),
-        format!("sleep 1\n: > '{}'\necho ok\n", root.join(MARKER).display()),
-    )
-    .unwrap();
+    seed_with(root, &yaml, &[]);
+    // The outer sibling still runs when the inner node failed.
+    script(
+        root,
+        "hold1.sh",
+        &slow_until(root, &[of_node("node_finished", "x1")]),
+    );
     let (outcome, _, events) = run_events(root);
 
     assert_eq!(
@@ -653,7 +732,7 @@ fn a_resume_applies_the_policy_a_dead_driver_never_journaled() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let yaml = fork_playbook(", fork: { on_branch_failure: fail_fast, on_failure: rejected }");
-    seed(root, &yaml, 5);
+    seed(root, &yaml, MUST_BE_CANCELLED);
     let (_, run_id, _) = run_events(root);
     let run_dir = root.join(".apb/runs").join(&run_id);
     // The driver died right after `a` finished failed, while `b` was still
@@ -665,7 +744,7 @@ fn a_resume_applies_the_policy_a_dead_driver_never_journaled() {
     );
     let _ = fs::remove_file(root.join(COUNT));
 
-    let res = resume(root, &run_id, None).unwrap();
+    let res = resume_checked(root, &run_id, None).unwrap();
     assert_eq!(res.outcome, RunStatus::Failed);
     let events = read_all(&run_dir).unwrap();
     assert!(events.iter().any(|e| matches!(
@@ -682,7 +761,7 @@ fn a_resume_applies_the_policy_a_dead_driver_never_journaled() {
 fn a_resume_finishes_a_cancellation_a_paused_batch_left_undone() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    // `b` succeeds into the join at once; `a` fails a second later.
+    // `b` succeeds into the join at once; `a` fails after that.
     let yaml = fork_playbook(", fork: { on_branch_failure: fail_fast, on_failure: rejected }")
         .replace("scripts/fail.sh", "scripts/slowfail.sh")
         .replace("scripts/slow.sh", "scripts/ok.sh")
@@ -694,7 +773,8 @@ fn a_resume_finishes_a_cancellation_a_paused_batch_left_undone() {
             "  - { from: start, to: b }\n",
             "  - { from: start, to: b }\n  - { from: start, to: b2 }\n",
         );
-    seed_with(root, &yaml);
+    // `a` fails only once both `b` and `b2` delivered to the join.
+    seed_with(root, &yaml, &[edge("b", "j"), edge("b2", "j")]);
     let (_, run_id, _) = run_events(root);
     let run_dir = root.join(".apb/runs").join(&run_id);
     // Paused right after the policy was journaled, before any cancellation.
@@ -705,7 +785,7 @@ fn a_resume_finishes_a_cancellation_a_paused_batch_left_undone() {
     );
     let _ = fs::remove_file(root.join(COUNT));
 
-    let res = resume(root, &run_id, None).unwrap();
+    let res = resume_checked(root, &run_id, None).unwrap();
     assert_eq!(res.outcome, RunStatus::Failed);
     let events = read_all(&run_dir).unwrap();
     // `j` had `b`'s delivery and `a` dead: without the recovery it would run.
@@ -817,14 +897,17 @@ fn fail_fast_kills_a_long_sibling_when_a_later_branch_step_fails() {
             "  - { from: design2, to: assemble }\n",
             "  - { from: content, to: assemble }\n",
         ),
-        5,
+        MUST_BE_CANCELLED,
     );
     let clock = std::time::Instant::now();
     let (outcome, _, events) = run_events(root);
 
     assert_eq!(outcome, RunStatus::Failed);
     assert!(!root.join(MARKER).exists(), "content was waited out");
-    assert!(clock.elapsed() < std::time::Duration::from_secs(5));
+    assert!(
+        clock.elapsed() < std::time::Duration::from_secs(u64::from(MUST_BE_CANCELLED) / 2),
+        "the run ended only near the sibling's own end"
+    );
     assert_eq!(finished(&events, "design2"), ["failed"]);
     assert_eq!(finished(&events, "content"), ["cancelled"]);
     assert_eq!(
@@ -846,7 +929,7 @@ fn cancel_siblings_kills_a_long_sibling_when_a_later_branch_step_fails() {
             "  - { from: design2, to: assemble, condition: { type: node_status, node: design2, equals: success } }\n  - { from: design2, to: rejected, condition: { type: node_status, node: design2, equals: failure } }\n",
             "  - { from: content, to: assemble, condition: { type: node_status, node: content, equals: success } }\n  - { from: content, to: rejected, condition: { type: node_status, node: content, equals: failure } }\n",
         ),
-        5,
+        MUST_BE_CANCELLED,
     );
     let (outcome, _, events) = run_events(root);
 
@@ -869,6 +952,12 @@ fn a_fast_branch_takes_its_next_step_while_the_slow_branch_runs() {
         .replace("  - { id: rejected, type: script, script: \"scripts/count.sh\", runner: sh }\n  - { id: lost, type: finish, outcome: failure }\n", "")
         .replace("  - { from: rejected, to: lost }\n", "");
     seed(root, &yaml, 1);
+    // `content` still runs when `design2` starts.
+    script(
+        root,
+        "slow.sh",
+        &slow_until(root, &[of_node("node_started", "design2")]),
+    );
     let (outcome, _, events) = run_events(root);
 
     assert_eq!(outcome, RunStatus::Succeeded);
@@ -922,11 +1011,21 @@ edges:
   - { from: j, to: done }
 "#;
     seed(root, yaml, 1);
-    fs::write(
-        root.join(".apb/playbooks/fk/1.0.0/scripts/nap.sh"),
-        "sleep 0.3\necho ok\n",
-    )
-    .unwrap();
+    // Each member marks its start; the first waits (at most 30 s) until a
+    // second one started, so two surely overlap on the journal. The nap
+    // after it gives a third member, were one admitted, time to overlap too.
+    let marks = root.join(".apb/nap-started");
+    fs::create_dir_all(&marks).unwrap();
+    script(
+        root,
+        "nap.sh",
+        &format!(
+            ": > '{m}'/$$\ni=0\nwhile [ \"$(ls '{m}' | wc -l)\" -lt 2 ] && [ $i -lt 600 ]; do i=$((i+1)); sleep 0.05; done\n\
+             if [ \"$(ls '{m}' | wc -l)\" -lt 2 ]; then echo 'no second member started' >&2; exit 1; fi\n\
+             sleep 0.3\necho ok\n",
+            m = marks.display()
+        ),
+    );
     let (outcome, _, events) = run_events(root);
 
     assert_eq!(outcome, RunStatus::Succeeded);
@@ -957,6 +1056,13 @@ fn a_resume_mid_pipeline_completes_the_run() {
         .replace("  - { id: rejected, type: script, script: \"scripts/count.sh\", runner: sh }\n  - { id: lost, type: finish, outcome: failure }\n", "")
         .replace("  - { from: rejected, to: lost }\n", "");
     seed(root, &yaml, 1);
+    // `content` still runs when `design2` starts, in the first run and again
+    // on the resume (the cut journal keeps that line).
+    script(
+        root,
+        "slow.sh",
+        &slow_until(root, &[of_node("node_started", "design2")]),
+    );
     let (_, run_id, _) = run_events(root);
     let run_dir = root.join(".apb/runs").join(&run_id);
     // The driver died after design2 was admitted mid-batch, with content
@@ -968,7 +1074,7 @@ fn a_resume_mid_pipeline_completes_the_run() {
     );
     let _ = fs::remove_file(root.join(MARKER));
 
-    let res = resume(root, &run_id, None).unwrap();
+    let res = resume_checked(root, &run_id, None).unwrap();
     assert_eq!(res.outcome, RunStatus::Succeeded);
     let events = read_all(&run_dir).unwrap();
     assert_eq!(finished(&events, "assemble"), ["succeeded"]);
@@ -976,7 +1082,7 @@ fn a_resume_mid_pipeline_completes_the_run() {
 }
 
 /// `b` reaches the `require` join while `a` still runs (the join is not ready
-/// then); `a` fails a second later. The join is re-offered once the batch
+/// then); `a` fails after that. The join is re-offered once the batch
 /// ends and refuses, instead of being forgotten.
 #[test]
 fn a_join_a_sibling_reached_early_is_reoffered_when_the_late_branch_dies() {
@@ -988,6 +1094,8 @@ fn a_join_a_sibling_reached_early_is_reoffered_when_the_late_branch_dies() {
             "slowfail.sh",
             "  - { from: j, to: done, condition: { type: node_status, node: j, equals: success } }\n  - { from: j, to: handled, condition: { type: node_status, node: j, equals: failure } }\n",
         ),
+        // `a` fails only once `b` reached the join.
+        &[edge("b", "j")],
     );
     let (outcome, _, events) = run_events(root);
 
@@ -1027,17 +1135,42 @@ edges:
   - { from: k, to: done }
 "#;
     seed(root, yaml, 1);
+    // `j` runs until the note is posted (at most 60 s), so the note always
+    // lands while `j` runs, however slow the poster is; it fails at once,
+    // with a message, when the poster gave up without posting.
+    let posted = root.join(".apb/note-posted");
+    let gave_up = root.join(".apb/note-not-posted");
     fs::write(
         root.join(".apb/playbooks/fk/1.0.0/scripts/nap.sh"),
-        "sleep 1\necho ok\n",
+        format!(
+            "i=0\nwhile [ ! -f '{p}' ] && [ ! -f '{g}' ] && [ $i -lt 1200 ]; do i=$((i+1)); sleep 0.05; done\n\
+             if [ ! -f '{p}' ]; then echo 'the note was never posted' >&2; exit 1; fi\necho ok\n",
+            p = posted.display(),
+            g = gave_up.display()
+        ),
     )
     .unwrap();
+    /// Marks the poster's end without a post, also when it panics, so the
+    /// waiting script ends at once.
+    struct GaveUp(std::path::PathBuf, bool);
+    impl Drop for GaveUp {
+        fn drop(&mut self) {
+            if !self.1 {
+                let _ = fs::write(&self.0, "");
+            }
+        }
+    }
+    let run_ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let runs = root.join(".apb/runs");
     let poster = {
         let runs = runs.clone();
+        let run_ended = run_ended.clone();
         std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            while std::time::Instant::now() < deadline {
+            let mut guard = GaveUp(gave_up, false);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while std::time::Instant::now() < deadline
+                && !run_ended.load(std::sync::atomic::Ordering::SeqCst)
+            {
                 if let Some(run_dir) = fs::read_dir(&runs)
                     .ok()
                     .and_then(|mut d| d.next())
@@ -1053,13 +1186,25 @@ edges:
                         },
                     )
                     .unwrap();
+                    fs::write(&posted, "").unwrap();
+                    guard.1 = true;
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         })
     };
+    // The poster stops as soon as the run ended, posted or not, also when
+    // the run panics.
+    struct RunEnded(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for RunEnded {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let ended = RunEnded(run_ended);
     let (outcome, _, events) = run_events(root);
+    drop(ended);
     poster.join().unwrap();
     assert_eq!(outcome, RunStatus::Succeeded);
     let applied = position(
@@ -1112,7 +1257,10 @@ edges:
     let marker = root.join(".apb").join(MARKER);
     fs::write(
         vdir.join("scripts/slow.sh"),
-        format!("sleep 3\n: > '{}'\necho slow\n", marker.display()),
+        format!(
+            "sleep {MUST_BE_CANCELLED}\n: > '{}'\necho slow\n",
+            marker.display()
+        ),
     )
     .unwrap();
     for args in [
@@ -1191,11 +1339,23 @@ fn a_fan_in_inside_a_cycle_runs_once_per_pass_in_either_order() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         seed(root, &cycle_fan_in(a, b), 1);
-        fs::write(
-            root.join(".apb/playbooks/fk/1.0.0/scripts/nap.sh"),
-            "sleep 0.5\necho ok\n",
-        )
-        .unwrap();
+        // The `nap.sh` branch ends only after the other branch ended in the
+        // same pass: its n-th run waits for the other's n-th `node_finished`,
+        // so each case covers the order it names.
+        let other = if a == "ok.sh" { "a" } else { "b" };
+        script(
+            root,
+            "nap.sh",
+            &format!(
+                "n=$(($(cat '{c}' 2>/dev/null || echo 0) + 1))\necho $n > '{c}'\ni=0\n\
+                 until [ \"$(cat '{runs}'/*/events.jsonl | grep -cF '{l}')\" -ge $n ]; do i=$((i+1)); \
+                 if [ $i -ge 600 ]; then echo 'no {other} end in pass '$n >&2; exit 1; fi; sleep 0.05; done\n\
+                 echo ok\n",
+                c = root.join(".apb/nap-count").display(),
+                runs = root.join(".apb/runs").display(),
+                l = of_node("node_finished", other),
+            ),
+        );
         let (outcome, _, events) = run_events(root);
         assert_eq!(outcome, RunStatus::Succeeded, "{a}/{b}");
         assert_eq!(count_runs(root), 2, "c once per pass ({a}/{b})");
@@ -1243,7 +1403,7 @@ fn a_resume_inside_a_require_join_runs_it_on_the_deliveries_it_had() {
         &[],
     );
 
-    let res = resume(root, &run_id, None).unwrap();
+    let res = resume_checked(root, &run_id, None).unwrap();
     assert_eq!(res.outcome, RunStatus::Succeeded);
     let events = read_all(&run_dir).unwrap();
     assert!(
@@ -1278,7 +1438,7 @@ fn a_re_run_of_the_failed_branch_runs_the_require_join() {
     let (outcome, run_id, _) = run_events(root);
     assert_eq!(outcome, RunStatus::Failed);
 
-    let res = resume(root, &run_id, Some("a")).unwrap();
+    let res = resume_checked(root, &run_id, Some("a")).unwrap();
     assert_eq!(res.outcome, RunStatus::Succeeded);
     let events = read_all(&root.join(".apb/runs").join(&run_id)).unwrap();
     assert_eq!(finished(&events, "a"), ["failed", "succeeded"]);

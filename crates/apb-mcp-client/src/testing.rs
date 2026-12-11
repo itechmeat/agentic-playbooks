@@ -446,8 +446,9 @@ impl StubServer {
         lines_of(&self.dir.join("cwd_entries.log"))
     }
 
-    /// Whether `pid` has exited (gone, or a zombie nobody reaped yet):
-    /// `ps -o stat= -p <pid>`. For tests only; sends nothing.
+    /// Whether `pid` has exited (gone, a zombie nobody reaped yet, or dead
+    /// and being removed): `ps -o stat= -p <pid>`. For tests only; sends
+    /// nothing.
     pub fn has_exited(pid: u32) -> bool {
         let Ok(out) = std::process::Command::new("ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])
@@ -457,7 +458,7 @@ impl StubServer {
         };
         let stat = String::from_utf8_lossy(&out.stdout);
         let stat = stat.trim();
-        stat.is_empty() || stat.starts_with('Z')
+        stat.is_empty() || stat.starts_with(['Z', 'X', 'x'])
     }
 
     /// Writes `dir/protocol_version`, the `protocolVersion` a legacy

@@ -60,6 +60,9 @@ mod bundled_global_scenario_test;
 mod bundled_scenarios_test;
 #[path = "suite/cache_cli.rs"]
 mod cache_cli;
+// Every platform; its tests that run scripts/ci-changes.sh are Linux-only.
+#[path = "suite/ci_paths_test.rs"]
+mod ci_paths_test;
 #[path = "suite/cli_test.rs"]
 mod cli_test;
 #[path = "suite/cloud_models_cli_test.rs"]

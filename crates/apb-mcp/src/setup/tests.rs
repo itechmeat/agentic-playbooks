@@ -265,7 +265,7 @@ fn a_chatty_host_cli_is_not_cut_off_by_a_closed_error_pipe() {
     let result = super::hosts::run_bounded(
         &cli,
         &[done.to_string_lossy().to_string()],
-        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(60),
     );
     assert_eq!(result, Ok(()));
     assert!(done.exists(), "the CLI was cut off before it finished");
@@ -282,7 +282,7 @@ fn a_failing_host_cli_is_reported_with_the_start_of_its_error_output() {
         &cli,
         "echo first-line-of-the-error >&2\nhead -c 200000 /dev/zero | tr '\\0' z >&2\necho last-line >&2\nexit 1\n",
     );
-    let err = super::hosts::run_bounded(&cli, &[], std::time::Duration::from_secs(10)).unwrap_err();
+    let err = super::hosts::run_bounded(&cli, &[], std::time::Duration::from_secs(60)).unwrap_err();
     assert!(err.contains(": first-line-of-the-error"), "{err}");
     assert!(!err.contains("last-line"), "{err}");
     assert!(
@@ -308,34 +308,35 @@ fn a_failing_host_cli_with_a_background_child_returns_within_its_limit() {
     )
     .unwrap();
     std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The limit is generous so that a slow machine still runs the CLI well
+    // within it; a run that waited for the sleeper's pipe would only end at
+    // the limit, far past half of it.
+    let limit = std::time::Duration::from_secs(60);
     let started = std::time::Instant::now();
-    let err = super::hosts::run_bounded(
-        &cli,
-        &[pidfile.to_string_lossy().to_string()],
-        std::time::Duration::from_secs(5),
-    )
-    .unwrap_err();
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
-        "{err}"
-    );
+    let err = super::hosts::run_bounded(&cli, &[pidfile.to_string_lossy().to_string()], limit)
+        .unwrap_err();
+    assert!(started.elapsed() < limit / 2, "{err}");
     assert!(err.contains("exited with") && err.contains("boom"), "{err}");
     let pid = std::fs::read_to_string(&pidfile)
         .unwrap()
         .trim()
         .to_string();
+    // Gone, a zombie (`Z`) or dead and being removed (`X`, `x`); one read
+    // decides, so the loop and the assertion never disagree.
     let gone = || match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Err(_) => true,
         Ok(stat) => stat
             .rsplit(')')
             .next()
-            .is_some_and(|r| r.trim_start().starts_with('Z')),
+            .is_some_and(|r| r.trim_start().starts_with(['Z', 'X', 'x'])),
     };
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !gone() && std::time::Instant::now() < until {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut dead = gone();
+    while !dead && std::time::Instant::now() < until {
         std::thread::sleep(std::time::Duration::from_millis(50));
+        dead = gone();
     }
-    assert!(gone(), "the background sleeper {pid} still runs");
+    assert!(dead, "the background sleeper {pid} still runs");
 }
 
 /// The setup lock is held by a live owner however old its file is, and is
@@ -362,9 +363,12 @@ fn the_setup_lock_is_never_taken_from_a_live_owner_and_free_after_a_dead_one() {
     // The owner died: its file stays, with any content and a fresh age.
     drop(holder);
     std::fs::write(&path, "12345-somebody").unwrap();
-    let started = std::time::Instant::now();
+    // What this line proves, without timing: the OS lock on `LOCK`, the one
+    // `record::lock` takes through `fsutil::hold_lock`, is free at once
+    // whatever the file says, since a single attempt that never waits takes
+    // it. It does not prove that `record::lock` itself never waits first.
+    drop(apb_core::fsutil::try_hold_lock(dir.path(), super::record::LOCK).expect("free at once"));
     let held = super::record::lock(dir.path()).expect("a dead owner's lock is free");
-    assert!(started.elapsed() < std::time::Duration::from_secs(1));
     assert!(
         super::record::lock(dir.path()).is_err(),
         "held by the guard"

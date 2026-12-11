@@ -1097,10 +1097,15 @@ mod tests {
             }
         }
 
+        // `sleep` itself, not `sh -c "sleep 30"`: dash forks the command
+        // instead of replacing itself, so killing the shell left the
+        // `sleep` holding the test's output pipes (nextest's LEAK).
         let child = Reaped(
-            std::process::Command::new("sh")
-                .arg("-c")
-                .arg("sleep 30")
+            std::process::Command::new("sleep")
+                .arg("30")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .spawn()
                 .expect("spawn a live child"),
         );

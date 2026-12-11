@@ -122,13 +122,13 @@ fn report_scripts(root: &Path) -> Vec<(&'static str, String)> {
             format!("{}{}", after_finished(root, "b"), gate(root)),
         ),
         ("slow.sh", format!("{}echo ok\n", after_finished(root, "c"))),
-        // `notify` of DIAMOND_NOTIFY: finishes only after the join did, then
-        // two seconds more. It cannot wait for `done` itself: reaching
-        // `done` ends the run, so the wait would never see it. The margin is
-        // the time the drive has to route `j` into `done` and finish there.
+        // `notify` of DIAMOND_NOTIFY: finishes only after the join's
+        // `node_finished` is in the journal. The drive routes the two only
+        // once both ended, in the order they finished, so the join's route
+        // reaches `done` first on a machine of any speed, with no margin.
         (
             "after_j.sh",
-            format!("{}sleep 2\necho ok\n", after_finished(root, "j")),
+            format!("{}echo ok\n", after_finished(root, "j")),
         ),
     ]
 }
@@ -771,14 +771,15 @@ edges:
 fn a_rerun_runs_the_siblings_its_failure_cancelled_before_the_join() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    // `b` outlives `a` (the gate) by seconds in the first pass, so
-    // `fail_fast` cancels it; on the re-run it is quick.
+    // `b` outlives `a` (the gate) by far more than any machine takes to
+    // cancel it in the first pass, so `fail_fast` cancels it; on the re-run
+    // it is quick.
     let scripts = vec![
         ("gate.sh", gate(root)),
         (
             "slow.sh",
             format!(
-                "if [ -e '{}' ]; then sleep 0.2; else sleep 5; fi\necho ok\n",
+                "if [ -e '{}' ]; then sleep 0.2; else sleep 60; fi\necho ok\n",
                 root.join(PASS).display()
             ),
         ),

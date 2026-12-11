@@ -1,0 +1,6 @@
+# actionlint 1.7.7 does not know these hosted runner labels yet; listed here
+# so the workflows keep the labels as GitHub names them.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
+    - macos-15-intel

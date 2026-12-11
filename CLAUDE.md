@@ -2019,6 +2019,34 @@ so the branch that lands the update regenerates the file; every other exit,
 author, push to main and the release gate still fail
 (`release_workflow_test` pins it).
 
+### CI (which jobs a pull request runs)
+
+A pull request runs only the jobs its change needs. The `changes` job of
+`.github/workflows/ci.yml` classifies the files the pull request brings
+(the diff between the merge commit and the base tip) by
+`.github/ci-paths.txt` through `scripts/ci-changes.sh`: `prose` (documents
+nothing compiles in and no test reads) runs only the prose lint job;
+`docs-read` (documents compiled in or read by tests, such as
+`docs/HOWTO-authoring.md`, `docs/MCP.md` and `llms.txt`) runs the Linux
+tests (which include the prose lint) and the crates check; `web` runs the
+web, lint, crates and Linux test jobs; `full` (code, scripts, workflows,
+fixtures and every path no rule names) runs every job but the separate
+prose job, and so do an empty or unreadable diff, any error of the script
+and every push to main. The classes apply only to a pull request into
+`main`: one into any other branch runs `full` too, since the checks it
+leaves on its head commit would count for a pull request of that head into
+`main`. Nothing an earlier run printed is read. A draft
+leaves the macOS leg out only when the GitHub API says it is a draft now
+(a read that fails counts as ready), and such a run fails
+`build-and-test` ("draft: the macOS tests did not run"), so a draft's run
+gives quick results but never satisfies the ruleset; marking it ready
+(`ready_for_review`) starts a run that includes the leg. The required
+`build-and-test` runs under `always()`, also in a cancelled run, and passes
+exactly a wanted job that succeeded or an unwanted job that was skipped,
+with at least one wanted job run. A new top-level path fails
+`ci_paths_test` until it is classified; a document a Rust source compiles
+in or opens from the repository must leave `prose` in the same change.
+
 ## Required gates
 
 - **Before code is ready to commit:** run code-ranker and fix any violation.

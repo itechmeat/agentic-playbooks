@@ -1123,75 +1123,333 @@ fn testing_features_stay_in_test_builds() {
     );
 }
 
-/// The aggregate check the main ruleset requires runs under `!cancelled()`,
-/// so it also runs after a job it needs failed; it fails only on what its
-/// step compares. Every job it needs therefore has its own variable and its
-/// own comparison, the packaging job `crates` and the minimum Rust version
-/// job `msrv` included.
+/// The jobs `changes` gates, each with the output of `changes` that wants it.
+const GATED: [(&str, &str); 8] = [
+    ("web", "web"),
+    ("lint", "lint"),
+    ("test-linux", "test_linux"),
+    ("journal-corpus", "journal_corpus"),
+    ("crates", "crates"),
+    ("msrv", "msrv"),
+    ("test-macos", "test_macos"),
+    ("prose", "prose"),
+];
+
+fn ci_jobs() -> yaml_serde::Mapping {
+    load(&repo_root().join(".github/workflows/ci.yml"))
+        .get("jobs")
+        .and_then(Value::as_mapping)
+        .expect("ci.yml jobs")
+        .clone()
+}
+
+/// A change runs only the jobs it needs: `changes` comes first, every
+/// other job but the aggregate needs it and runs only on its own output,
+/// the pull request trigger includes `ready_for_review` (a draft leaves the
+/// macOS leg out, and marking it ready runs it), a newer run of a pull
+/// request cancels the older one and a run on main is never cancelled, the
+/// classification is the script's with exactly the environment it reads,
+/// and the token of `changes` reads the pull request, nothing more.
+#[test]
+fn every_job_runs_only_when_the_changes_job_wants_it() {
+    let doc = load(&repo_root().join(".github/workflows/ci.yml"));
+    let types: Vec<&str> = doc
+        .get("on")
+        .and_then(|o| o.get("pull_request"))
+        .and_then(|p| p.get("types"))
+        .and_then(Value::as_sequence)
+        .expect("pull_request types")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        types,
+        ["opened", "synchronize", "reopened", "ready_for_review"],
+        "the default types plus ready_for_review"
+    );
+    assert_eq!(
+        doc.get("concurrency")
+            .and_then(|c| c.get("group"))
+            .and_then(Value::as_str),
+        Some("ci-${{ github.ref }}"),
+        "every event of one pull request shares the group, so a newer run cancels the older"
+    );
+    assert_eq!(
+        doc.get("concurrency")
+            .and_then(|c| c.get("cancel-in-progress"))
+            .and_then(Value::as_str),
+        Some("${{ github.event_name == 'pull_request' }}"),
+        "only a pull request run is cancelled; main's run saves the caches"
+    );
+    let jobs = ci_jobs();
+    let mut ids: Vec<&str> = jobs.keys().filter_map(Value::as_str).collect();
+    ids.sort_unstable();
+    let mut expected: Vec<&str> = GATED.iter().map(|(j, _)| *j).collect();
+    expected.extend(["changes", "build-and-test"]);
+    expected.sort_unstable();
+    assert_eq!(
+        ids, expected,
+        "every job is gated or is `changes` or the aggregate"
+    );
+    for (job, output) in GATED {
+        let j = jobs.get(job).expect("gated job");
+        assert_eq!(needs(j), ["changes"], "{job} needs changes");
+        assert_eq!(
+            condition(j),
+            format!("${{{{ needs.changes.outputs.{output} == 'true' }}}}"),
+            "{job} runs on its own output"
+        );
+    }
+    let changes = jobs.get("changes").expect("changes job");
+    assert!(needs(changes).is_empty() && condition(changes).is_empty());
+    let perms = changes
+        .get("permissions")
+        .and_then(Value::as_mapping)
+        .expect("changes permissions");
+    let mut granted: Vec<String> = perms
+        .iter()
+        .map(|(k, v)| format!("{}:{}", k.as_str().unwrap_or(""), v.as_str().unwrap_or("")))
+        .collect();
+    granted.sort();
+    assert_eq!(granted, ["contents:read", "pull-requests:read"]);
+    let steps = Release::steps(changes);
+    let checkout = steps[0];
+    assert_eq!(
+        checkout
+            .get("with")
+            .and_then(|w| w.get("fetch-depth"))
+            .and_then(Value::as_u64),
+        Some(2),
+        "the merge commit and both its parents"
+    );
+    assert_eq!(
+        checkout
+            .get("with")
+            .and_then(|w| w.get("persist-credentials"))
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    let classify = steps
+        .iter()
+        .find(|s| s.get("id").and_then(Value::as_str) == Some("classify"))
+        .expect("the classify step");
+    assert_eq!(
+        run_of(classify).trim(),
+        "scripts/ci-changes.sh workflow \"$GITHUB_OUTPUT\""
+    );
+    // Event fields reach the script through the environment only, never
+    // spliced into the command.
+    let mut env: Vec<(String, String)> = classify
+        .get("env")
+        .and_then(Value::as_mapping)
+        .expect("the classify env")
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().expect("name").to_string(),
+                v.as_str().expect("value").to_string(),
+            )
+        })
+        .collect();
+    env.sort();
+    let expected_env: Vec<(String, String)> = [
+        ("BASE_REF", "${{ github.base_ref }}"),
+        ("DRAFT", "${{ github.event.pull_request.draft }}"),
+        ("EVENT", "${{ github.event_name }}"),
+        ("GH_TOKEN", "${{ github.token }}"),
+        ("PR", "${{ github.event.pull_request.number }}"),
+        ("REPO", "${{ github.repository }}"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    assert_eq!(env, expected_env, "the environment the script reads");
+    // The jobs run the same actions as before this gating, at the same commits.
+    let mut uses = Vec::new();
+    collect_uses(&doc, &mut uses);
+    let uses: std::collections::BTreeSet<String> = uses.into_iter().collect();
+    let pinned: std::collections::BTreeSet<String> = [
+        "EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa",
+        "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
+        "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+        "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87",
+        "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
+        "taiki-e/install-action@45fceba0fc176f41d2aee1ca9d6598ba628eea62",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(uses, pinned, "no new action and no moved pin in ci.yml");
+    // The prose job runs the prose lint alone and fails when it selects nothing.
+    let prose = jobs.get("prose").expect("prose job");
+    let lint = Release::steps(prose)
+        .into_iter()
+        .map(run_of)
+        .find(|r| r.contains("cargo nextest run"))
+        .expect("prose runs nextest");
+    assert!(
+        lint.contains("--no-tests=fail")
+            && lint.contains("-p agentic-playbooks-core --test main")
+            && lint.contains("test(prose_lint_test::)"),
+        "{lint}"
+    );
+}
+
+/// The aggregate check the main ruleset requires runs under `always()`, so
+/// it also runs after a job it needs failed or was skipped and when the run
+/// was cancelled (a skipped required check would count as passed). For
+/// every gated job exactly two combinations pass: wanted and `success`, or
+/// not wanted and `skipped`; `changes` itself must succeed, at least one
+/// wanted job must have run, and a macOS leg a draft left out fails it.
+/// GitHub reports a job skipped by `if:` as a passed required check, so this
+/// is the only place a skip is judged.
 #[cfg(unix)]
 #[test]
-fn the_required_check_fails_unless_every_linux_job_succeeded() {
-    let doc = load(&repo_root().join(".github/workflows/ci.yml"));
-    let job = doc
-        .get("jobs")
-        .and_then(|j| j.get("build-and-test"))
-        .expect("the build-and-test job");
+fn the_required_check_passes_only_wanted_successes_and_unwanted_skips() {
+    let jobs = ci_jobs();
+    let job = jobs.get("build-and-test").expect("the build-and-test job");
     let mut needed = needs(job);
     needed.sort();
-    assert_eq!(
-        needed,
-        [
-            "crates",
-            "journal-corpus",
-            "lint",
-            "msrv",
-            "test-linux",
-            "web"
-        ],
-        "build-and-test needs every Linux job"
-    );
-    assert_eq!(condition(job), "${{ !cancelled() }}");
+    let mut expected: Vec<String> = GATED.iter().map(|(j, _)| j.to_string()).collect();
+    expected.push("changes".into());
+    expected.sort();
+    assert_eq!(needed, expected, "build-and-test needs every job");
+    assert_eq!(condition(job), "${{ always() }}");
     let steps = Release::steps(job);
     assert_eq!(steps.len(), 1, "one comparing step");
     let env = steps[0]
         .get("env")
         .and_then(Value::as_mapping)
         .expect("the step env");
-    let mut mapped: Vec<(String, String)> = env
-        .iter()
-        .map(|(k, v)| {
-            let value = v.as_str().expect("env value");
-            let job = value
+    // Each variable is either a job's result or a want of `changes`.
+    let mut result_var = std::collections::BTreeMap::new();
+    let mut want_var = std::collections::BTreeMap::new();
+    let mut draft_var = None;
+    for (k, v) in env {
+        let name = k.as_str().expect("env name").to_string();
+        let value = v.as_str().expect("env value");
+        if value == "${{ needs.changes.outputs.draft_skipped_macos }}" {
+            assert!(draft_var.replace(name).is_none(), "{value} twice");
+        } else if let Some(out) = value
+            .strip_prefix("${{ needs.changes.outputs.")
+            .and_then(|s| s.strip_suffix(" }}"))
+        {
+            assert!(
+                want_var.insert(out.to_string(), name).is_none(),
+                "{value} twice"
+            );
+        } else {
+            let j = value
                 .strip_prefix("${{ needs.")
                 .and_then(|s| s.strip_suffix(".result }}"))
-                .unwrap_or_else(|| panic!("{value} maps a job result"));
-            (job.to_string(), k.as_str().expect("env name").to_string())
-        })
-        .collect();
-    mapped.sort();
-    let jobs: Vec<&str> = mapped.iter().map(|(j, _)| j.as_str()).collect();
-    assert_eq!(jobs, needed, "one variable per needed job and nothing else");
+                .unwrap_or_else(|| panic!("{value} maps a job result or a want"));
+            assert!(
+                result_var.insert(j.to_string(), name).is_none(),
+                "{value} twice"
+            );
+        }
+    }
+    let result_jobs: Vec<String> = result_var.keys().cloned().collect();
+    assert_eq!(result_jobs, expected, "one result variable per needed job");
+    let wants: Vec<&str> = want_var.keys().map(String::as_str).collect();
+    let mut outputs: Vec<&str> = GATED.iter().map(|(_, o)| *o).collect();
+    outputs.sort_unstable();
+    assert_eq!(wants, outputs, "one want variable per gated job");
+
+    let draft_var = draft_var.expect("the draft flag of changes");
 
     let script = run_of(steps[0]);
-    let run = |failing: Option<(&str, &str)>| -> bool {
+    // `wants` and `results` by gated job; `changes` the result of changes;
+    // `draft` the draft flag (`missing` leaves it unset).
+    let run_draft = |changes: &str,
+                     draft: &str,
+                     state: &dyn Fn(&str) -> (&'static str, &'static str)|
+     -> bool {
         let mut cmd = std::process::Command::new("bash");
-        cmd.arg("-c").arg(script);
-        for (_, var) in &mapped {
-            let value = match failing {
-                Some((v, result)) if v == var => result,
-                _ => "success",
-            };
-            cmd.env(var, value);
+        cmd.args(["--noprofile", "--norc", "-e", "-c", script]);
+        cmd.env(&result_var["changes"], changes);
+        if draft != "missing" {
+            cmd.env(&draft_var, draft);
+        }
+        for (job, output) in GATED {
+            let (want, result) = state(job);
+            if want != "missing" {
+                cmd.env(&want_var[output], want);
+            }
+            if result != "missing" {
+                cmd.env(&result_var[job], result);
+            }
         }
         cmd.output().expect("run bash").status.success()
     };
-    assert!(run(None), "every job succeeded");
-    for (_, var) in &mapped {
-        for result in ["failure", "cancelled", "skipped"] {
-            assert!(
-                !run(Some((var, result))),
-                "{var}={result} fails the required check"
-            );
+    let run = |changes: &str, state: &dyn Fn(&str) -> (&'static str, &'static str)| -> bool {
+        run_draft(changes, "false", state)
+    };
+    let wanted_ok = |_: &str| ("true", "success");
+    let unwanted_ok = |_: &str| ("false", "skipped");
+    let no_macos = |job: &str| {
+        if job == "test-macos" || job == "prose" {
+            ("false", "skipped")
+        } else {
+            ("true", "success")
+        }
+    };
+    assert!(run("success", &wanted_ok), "everything wanted and passed");
+    assert!(
+        !run("success", &unwanted_ok),
+        "nothing wanted and everything skipped checked nothing"
+    );
+    assert!(run("success", &no_macos), "a run that did not want macOS");
+    assert!(
+        !run_draft("success", "true", &no_macos),
+        "a draft's run that left macOS out never passes"
+    );
+    for draft in ["", "yes", "missing"] {
+        assert!(
+            !run_draft("success", draft, &wanted_ok),
+            "draft flag {draft:?} is not known, so the check fails"
+        );
+    }
+    // A cancelled run: `changes` or the jobs cancelled, the rest skipped.
+    for changes in ["failure", "cancelled", "skipped", ""] {
+        assert!(!run(changes, &wanted_ok), "changes={changes:?} fails");
+        assert!(!run(changes, &unwanted_ok), "changes={changes:?} fails");
+        assert!(
+            !run(changes, &|_: &str| ("missing", "skipped")),
+            "changes={changes:?} with no outputs fails"
+        );
+    }
+    for (target, _) in GATED {
+        for base in [
+            &wanted_ok as &dyn Fn(&str) -> (&'static str, &'static str),
+            &unwanted_ok,
+        ] {
+            for want in ["true", "false", "", "missing", "yes"] {
+                for result in ["success", "failure", "cancelled", "skipped", "", "missing"] {
+                    // Over all-skipped others, only the target's own run
+                    // makes a wanted job that ran.
+                    let base_ran = base(target).0 == "true";
+                    let passes = match (want, result) {
+                        ("true", "success") => true,
+                        ("false", "skipped") => base_ran,
+                        _ => false,
+                    };
+                    let state = |job: &str| {
+                        if job == target {
+                            (want, result)
+                        } else {
+                            base(job)
+                        }
+                    };
+                    assert_eq!(
+                        run("success", &state),
+                        passes,
+                        "{target}: wanted={want:?} result={result:?}"
+                    );
+                }
+            }
         }
     }
 }
@@ -2248,12 +2506,13 @@ fn the_publish_scripts_stay_portable_to_bash_3_2_and_bsd_tools() {
 const TOOLCHAIN_ACTION: &str = "dtolnay/rust-toolchain@";
 
 /// The index of the first step that runs cargo, a repository script (which
-/// runs cargo) or a dist build, if any.
+/// runs cargo; `scripts/ci-changes.sh` alone runs only bash, git and gh) or
+/// a dist build, if any.
 fn first_cargo_call(steps: &[&Value]) -> Option<usize> {
     steps.iter().position(|s| {
         let run = run_of(s);
         run.contains("dist build")
-            || run.contains("scripts/")
+            || (run.contains("scripts/") && !run.trim().starts_with("scripts/ci-changes.sh "))
             || run
                 .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
                 .any(|w| w == "cargo")

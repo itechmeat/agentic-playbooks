@@ -121,7 +121,7 @@ mod tests {
             // SAFETY: probing a pid this test started.
             let dead = unsafe { libc::kill(grandchild, 0) != 0 };
             dead || std::fs::read_to_string(format!("/proc/{grandchild}/stat"))
-                .is_ok_and(|s| s.contains(") Z "))
+                .is_ok_and(|s| s.contains(") Z ") || s.contains(") X ") || s.contains(") x "))
         });
         assert!(gone, "the grandchild survived the group kill");
     }

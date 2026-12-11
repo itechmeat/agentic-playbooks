@@ -606,12 +606,18 @@ mod tests {
                 std::thread::spawn(move || {
                     for i in 0..5 {
                         let tool = format!("t{i}");
-                        PinStore::record(
-                            "tracker",
-                            account,
-                            pin("sha256:tree", &[(tool.as_str(), "sha256:x")]),
-                        )
-                        .unwrap();
+                        // A waiter that lost every round to the other writer
+                        // is told to try again; the test does.
+                        crate::retry_while_busy(
+                            || {
+                                PinStore::record(
+                                    "tracker",
+                                    account,
+                                    pin("sha256:tree", &[(tool.as_str(), "sha256:x")]),
+                                )
+                            },
+                            |e| matches!(e, PinError::Write(msg) if crate::text_lock_busy(msg)),
+                        );
                     }
                 })
             })

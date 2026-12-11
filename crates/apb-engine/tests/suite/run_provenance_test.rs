@@ -223,6 +223,61 @@ fn seed_other(root: &Path, yaml: &str, scripts: &[(&str, &str)]) {
     fs::write(root.join(".apb/playbooks/p2/current"), "1.0.0").unwrap();
 }
 
+/// A script that marks `<name>.started` in `signals`, commits `<name>.txt`
+/// as `by <name>` and marks `<name>.done`; it stops at its first failing
+/// command and then marks `<name>.failed`. With `wait_for` (a mark such as
+/// `b.started` or `a.done`) it waits for that mark (at most 60 s) before it
+/// commits, and fails at once with a message when the mark's node failed:
+/// two members of one batch then surely overlap, while git, which refuses a
+/// second writer of the index, gets their commits one after the other on a
+/// machine of any speed. `<name>.done` follows the whole `git commit`, so
+/// every lock git took is released by then.
+fn committing_script(signals: &Path, name: &str, wait_for: Option<&str>) -> String {
+    let mark = |m: &str| signals.join(m).display().to_string();
+    let wait = wait_for.map_or_else(String::new, |m| {
+        let peer = m.split('.').next().unwrap_or(m);
+        format!(
+            "i=0\nwhile [ ! -f '{f}' ] && [ ! -f '{pf}' ] && [ $i -lt 1200 ]; do i=$((i+1)); sleep 0.05; done\n\
+             if [ -f '{pf}' ]; then echo '{peer} failed before {m}' >&2; exit 1; fi\n\
+             if [ ! -f '{f}' ]; then echo 'no mark {m} within 60 s' >&2; exit 1; fi\n",
+            f = mark(m),
+            pf = mark(&format!("{peer}.failed")),
+        )
+    });
+    format!(
+        "set -e\nfailed='{failed}'\ntrap 'rc=$?; if [ $rc -ne 0 ]; then : > \"$failed\"; fi' EXIT\n\
+         : > '{started}'\n{wait}echo {name} > {name}.txt\ngit add {name}.txt\n\
+         git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false \
+         commit -q -m 'by {name}'\n: > '{done}'\n",
+        failed = mark(&format!("{name}.failed")),
+        started = mark(&format!("{name}.started")),
+        done = mark(&format!("{name}.done")),
+    )
+}
+
+/// The subjects of every commit on `HEAD`, newest first.
+fn subjects(root: &Path) -> Vec<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["log", "--format=%s"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git log");
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// `listed` sorted by node, so a batch's order does not matter.
+fn listed_by_node(events: &[apb_engine::event::Event]) -> Vec<(String, Vec<String>)> {
+    let mut got = listed(events);
+    got.sort();
+    got
+}
+
 fn git_repo(root: &Path) {
     fs::write(root.join(".gitignore"), ".apb/\n").unwrap();
     git(root, &["init", "-q", "-b", "main"]);
@@ -286,13 +341,9 @@ edges:
 fn concurrent_nodes_never_list_each_others_commits() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let commit = |name: &str, delay: &str| {
-        format!(
-            "sleep {delay}\necho {name} > {name}.txt\ngit add {name}.txt\n\
-             git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false \
-             commit -q -m 'by {name}'\n"
-        )
-    };
+    let signals = tempfile::tempdir().unwrap();
+    let commit =
+        |name: &str, wait_for: Option<&str>| committing_script(signals.path(), name, wait_for);
     seed_other(
         root,
         r#"
@@ -311,18 +362,19 @@ edges:
   - { from: a, to: done }
   - { from: b, to: done }
 "#,
-        &[("a.sh", &commit("a", "0.2")), ("b.sh", &commit("b", "1"))],
+        &[
+            ("a.sh", &commit("a", Some("b.started"))),
+            ("b.sh", &commit("b", Some("a.done"))),
+        ],
     );
     git_repo(root);
     let res = run(root, "p2", None, RunOptions::default()).unwrap();
     assert_eq!(res.outcome, RunStatus::Succeeded);
+    assert_eq!(subjects(root), ["by b", "by a", "base"]);
     let events = read_all(&root.join(".apb/runs").join(&res.run_id)).unwrap();
-    for (node, subjects) in listed(&events) {
-        assert!(
-            subjects.iter().all(|s| *s == format!("by {node}")),
-            "{node}: {subjects:?}"
-        );
-    }
+    // Both commits were made, and neither batch member is credited with
+    // one: a member that did not run alone is not tracked.
+    assert_eq!(listed_by_node(&events), []);
 }
 
 /// Reading the node's commits never runs the repository's `gpg.program`
@@ -466,13 +518,9 @@ edges:
 fn the_chain_after_a_join_runs_alone_and_keeps_its_commits() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let commit = |name: &str, delay: &str| {
-        format!(
-            "sleep {delay}\necho {name} > {name}.txt\ngit add {name}.txt\n\
-             git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false \
-             commit -q -m 'by {name}'\n"
-        )
-    };
+    let signals = tempfile::tempdir().unwrap();
+    let commit =
+        |name: &str, wait_for: Option<&str>| committing_script(signals.path(), name, wait_for);
     seed_other(
         root,
         r#"
@@ -496,22 +544,23 @@ edges:
   - { from: k, to: done }
 "#,
         &[
-            ("a.sh", &commit("a", "0.1")),
-            ("b.sh", &commit("b", "0.5")),
-            ("j.sh", &commit("j", "0")),
-            ("k.sh", &commit("k", "0")),
+            ("a.sh", &commit("a", Some("b.started"))),
+            ("b.sh", &commit("b", Some("a.done"))),
+            ("j.sh", &commit("j", None)),
+            ("k.sh", &commit("k", None)),
         ],
     );
     git_repo(root);
     let res = run(root, "p2", None, RunOptions::default()).unwrap();
     assert_eq!(res.outcome, RunStatus::Succeeded);
+    assert_eq!(subjects(root), ["by k", "by j", "by b", "by a", "base"]);
     let events = read_all(&root.join(".apb/runs").join(&res.run_id)).unwrap();
-    let got = listed(&events);
-    for node in ["j", "k"] {
-        assert!(
-            got.iter()
-                .any(|(n, s)| n == node && s == &vec![format!("by {node}")]),
-            "{node} is credited with its commit: {got:?}"
-        );
-    }
+    // The batch members `a` and `b` are not tracked; `j` and `k`, which run
+    // alone, are each credited with exactly their own commit.
+    assert_eq!(
+        listed_by_node(&events),
+        ["j", "k"]
+            .map(|n| (n.to_string(), vec![format!("by {n}")]))
+            .to_vec()
+    );
 }

@@ -188,3 +188,44 @@ impl Drop for TestConfig {
         }
     }
 }
+
+/// Calls `call` again while it fails with an error `busy` accepts, for a
+/// test whose threads contend on a [`fsutil::lock_dir`] lock: the lock is
+/// not fair and gives up after about two seconds with "try again", so on a
+/// slow machine a waiter may lose every round to a holder that re-takes it.
+/// The test does what that answer asks, a few milliseconds apart. The guard
+/// of [`RETRY_BUSY_FOR`] stays well below the lock's stale limit, so a lock
+/// that is never released fails the test instead of being stolen.
+#[cfg(test)]
+pub(crate) fn retry_while_busy<T, E: std::fmt::Debug>(
+    mut call: impl FnMut() -> Result<T, E>,
+    busy: impl Fn(&E) -> bool,
+) -> T {
+    let deadline = std::time::Instant::now() + RETRY_BUSY_FOR;
+    loop {
+        match call() {
+            Ok(v) => return v,
+            Err(e) if busy(&e) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+}
+
+/// How long [`retry_while_busy`] keeps trying: half the lock's stale limit.
+#[cfg(test)]
+pub(crate) const RETRY_BUSY_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether `e` is the answer of a lock held by a live owner, the one a
+/// [`retry_while_busy`] caller retries: its kind and its text both.
+#[cfg(test)]
+pub(crate) fn io_lock_busy(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::WouldBlock && text_lock_busy(&e.to_string())
+}
+
+/// [`io_lock_busy`] for a store that carries the lock's error as text.
+#[cfg(test)]
+pub(crate) fn text_lock_busy(msg: &str) -> bool {
+    msg.ends_with("is held by a live owner; try again")
+}

@@ -557,21 +557,25 @@ mod tests {
             .unwrap()
             .trim()
             .to_string();
-        // Gone, or a zombie waiting to be reaped: no longer running.
+        // Gone, a zombie waiting to be reaped (`Z`) or dead and being
+        // removed (`X`, `x`): no longer running. One read decides, so the
+        // loop and the assertion never disagree.
         let running = || {
             std::fs::read_to_string(format!("/proc/{pid}/stat"))
                 .ok()
-                .and_then(|s| s.rsplit_once(") ").map(|(_, rest)| rest.starts_with('Z')))
-                .is_some_and(|zombie| !zombie)
+                .and_then(|s| {
+                    s.rsplit_once(") ")
+                        .map(|(_, rest)| !rest.starts_with(['Z', 'X', 'x']))
+                })
+                .unwrap_or(false)
         };
         let deadline = Instant::now() + Duration::from_secs(5);
-        while running() && Instant::now() < deadline {
+        let mut alive = running();
+        while alive && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
+            alive = running();
         }
-        assert!(
-            !running(),
-            "the scenario run's own child survived the timeout"
-        );
+        assert!(!alive, "the scenario run's own child survived the timeout");
 
         let report = ScenarioReport::not_run(&subject(), Verdict::Passed, "x".into());
         let text = serde_json::to_string(&report)

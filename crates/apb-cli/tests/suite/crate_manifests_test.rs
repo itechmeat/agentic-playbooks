@@ -619,6 +619,73 @@ fn an_all_skipped_plan_runs_no_cargo_command() {
     assert!(status.stdout.is_empty(), "{status:?}");
 }
 
+/// A check that fails while the verification directory is set (here the
+/// workspace names do not read, so the cleanup's own removal of the
+/// unpacked sources fails the same way) still removes its scratch folder
+/// and restores the manifest and the lockfile: the cleanup runs that removal
+/// in a subshell, so its `die` does not end the exit trap early.
+#[cfg(unix)]
+#[test]
+fn a_failed_check_leaves_no_scratch_folder() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let meta = metadata();
+    let version = members(&meta)[0].1["version"]
+        .as_str()
+        .expect("version")
+        .to_string();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    stand_in_repository(&repo, &version);
+    let script = repo.join("scripts/crates.sh");
+    let scratch = tmp.path().join("scratch");
+    std::fs::create_dir_all(&scratch).expect("mkdir");
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("mkdir");
+    let target = tmp.path().join("target");
+    // A member whose target has no name: the dependency check reads it, the
+    // workspace names do not.
+    let cargo = format!(
+        "#!/bin/sh
+if [ \"$1\" = metadata ]; then\n  \
+         echo '{{\"packages\":[{{\"id\":\"m\",\"name\":\"apb\",\"dependencies\":[],\"targets\":[{{\"kind\":[\"bin\"]}}]}}],\"workspace_members\":[\"m\"],\"target_directory\":\"{target}\"}}'\n  \
+         exit 0\nfi\nexit 1\n",
+        target = target.display()
+    );
+    let stub = bin.join("cargo");
+    std::fs::write(&stub, cargo).expect("write stub");
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let out = run_script(
+        &script,
+        &["check"],
+        &bin,
+        &[
+            ("TMPDIR", scratch.to_str().expect("utf-8")),
+            (
+                "CARGO_HOME",
+                tmp.path().join("cargo-home").to_str().expect("utf-8"),
+            ),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "the check fails: {stderr}");
+    assert!(
+        stderr.contains("the workspace package names could not be read"),
+        "{stderr}"
+    );
+    let left: Vec<_> = std::fs::read_dir(&scratch)
+        .expect("scratch")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert!(left.is_empty(), "the scratch folder is removed: {left:?}");
+    let status = std::process::Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=no"])
+        .current_dir(&repo)
+        .output()
+        .expect("git status");
+    assert!(status.stdout.is_empty(), "{status:?}");
+}
+
 /// The first `tool` on `PATH`.
 #[cfg(unix)]
 fn on_path(tool: &str) -> PathBuf {

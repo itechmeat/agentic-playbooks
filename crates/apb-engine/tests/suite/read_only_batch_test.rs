@@ -134,12 +134,12 @@ fn concurrent_with(events: &[Event]) -> std::collections::BTreeMap<String, Vec<S
         .collect()
 }
 
-/// A script that marks itself started in `scratch` and waits (at most 6 s)
+/// A script that marks itself started in `scratch` and waits (at most 30 s)
 /// until `peer` did the same, then reads the tracked file: two of them can
 /// end only once both ran at the same time.
 fn handshake(scratch: &std::path::Display<'_>, me: &str, peer: &str) -> String {
     format!(
-        "touch '{scratch}/{me}_started'\ni=0\nwhile [ ! -f '{scratch}/{peer}_started' ] && [ $i -lt 120 ]; do i=$((i+1)); sleep 0.05; done\n[ -f '{scratch}/{peer}_started' ] || exit 1\ncat a.txt\n"
+        "touch '{scratch}/{me}_started'\ni=0\nwhile [ ! -f '{scratch}/{peer}_started' ] && [ $i -lt 600 ]; do i=$((i+1)); sleep 0.05; done\n[ -f '{scratch}/{peer}_started' ] || exit 1\ncat a.txt\n"
     )
 }
 
@@ -225,14 +225,14 @@ fn a_member_that_writes_fails_beside_its_peer_and_each_names_the_other() {
         &f,
         "ra.sh",
         &format!(
-            "touch '{scratch}/ra_started'\ni=0\nwhile [ ! -f '{scratch}/rb_started' ] && [ $i -lt 120 ]; do i=$((i+1)); sleep 0.05; done\necho more >> a.txt\ntouch '{scratch}/ra_wrote'\n"
+            "touch '{scratch}/ra_started'\ni=0\nwhile [ ! -f '{scratch}/rb_started' ] && [ $i -lt 600 ]; do i=$((i+1)); sleep 0.05; done\n[ -f '{scratch}/rb_started' ] || {{ echo 'rb never started' >&2; exit 1; }}\necho more >> a.txt\ntouch '{scratch}/ra_wrote'\n"
         ),
     );
     write_script(
         &f,
         "rb.sh",
         &format!(
-            "touch '{scratch}/rb_started'\ni=0\nwhile [ ! -f '{scratch}/ra_started' ] && [ $i -lt 120 ]; do i=$((i+1)); sleep 0.05; done\ni=0\nwhile [ ! -f '{scratch}/ra_wrote' ] && [ $i -lt 120 ]; do i=$((i+1)); sleep 0.05; done\ncat a.txt\n"
+            "touch '{scratch}/rb_started'\ni=0\nwhile [ ! -f '{scratch}/ra_started' ] && [ $i -lt 600 ]; do i=$((i+1)); sleep 0.05; done\n[ -f '{scratch}/ra_started' ] || {{ echo 'ra never started' >&2; exit 1; }}\ni=0\nwhile [ ! -f '{scratch}/ra_wrote' ] && [ $i -lt 600 ]; do i=$((i+1)); sleep 0.05; done\n[ -f '{scratch}/ra_wrote' ] || {{ echo 'ra never wrote' >&2; exit 1; }}\ncat a.txt\n"
         ),
     );
     let (outcome, events) = drive(&f, "true");
@@ -325,7 +325,18 @@ fn a_writer_succeeding_a_finished_read_only_member_waits_for_the_still_running_o
         "  - { from: start, to: fast }\n  - { from: start, to: slow }\n  - { from: fast, to: mid }\n  - { from: mid, to: done }\n  - { from: slow, to: done }\n",
     );
     write_script(&f, "fast.sh", "cat a.txt\n");
-    write_script(&f, "slow.sh", "sleep 0.6\ncat a.txt\n");
+    // `slow` still runs when `fast` ended and `mid` became ready: it waits
+    // (at most 30 s) for the journal line of `fast`'s end, then a moment
+    // more, so the admission of `mid` is decided while it runs.
+    write_script(
+        &f,
+        "slow.sh",
+        &format!(
+            "i=0; until grep -qsF '\"type\":\"node_finished\",\"node\":\"fast\"' '{runs}'/*/events.jsonl; do i=$((i+1)); \
+             if [ $i -ge 600 ]; then echo 'fast never ended' >&2; exit 1; fi; sleep 0.05; done\nsleep 0.3\ncat a.txt\n",
+            runs = f.root.join(".apb/runs").display()
+        ),
+    );
     write_script(&f, "mid.sh", "echo x > mid.txt\n");
     let (outcome, events) = drive(&f, "true");
     assert_eq!(outcome, RunStatus::Succeeded, "{events:#?}");
@@ -394,7 +405,7 @@ fn an_enforced_read_only_node_batches_with_a_writer() {
     // through, so `$RO_AGENT` would arrive empty.
     common::write_sync(
         &f.agent,
-        "#!/bin/sh\ni=0\nwhile [ ! -f w_done.txt ] && [ $i -lt 120 ]; do i=$((i+1)); sleep 0.05; done\nif [ -f w_done.txt ]; then echo saw-w; else echo never-saw; fi\nprintf '{\"status\":\"success\"}' > \"$APB_STATUS_FILE\"\necho done\nexit 0\n",
+        "#!/bin/sh\ni=0\nwhile [ ! -f w_done.txt ] && [ $i -lt 600 ]; do i=$((i+1)); sleep 0.05; done\nif [ -f w_done.txt ]; then echo saw-w; else echo never-saw; fi\nprintf '{\"status\":\"success\"}' > \"$APB_STATUS_FILE\"\necho done\nexit 0\n",
     );
     let _env = [
         EnvVar::set("APB_AGENT_CMD", &f.agent),

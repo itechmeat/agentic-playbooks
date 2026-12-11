@@ -1,0 +1,94 @@
+# Which CI jobs a change needs, read by scripts/ci-changes.sh (the `changes`
+# job of .github/workflows/ci.yml) and by crates/apb-cli/tests/suite/ci_paths_test.rs.
+#
+# Two kinds of lines, blank lines and `#` comments aside:
+#
+#   jobs <class> <job>...   the jobs a file of that class needs
+#   <pattern> <class>       which class a path is in; the first match wins
+#
+# A pattern that ends in `/` takes every path below that folder. Any other
+# pattern is a glob over the whole path whose `*` and `?` never cross a `/`.
+# A pattern may not hold `[` or a backslash (the script fails closed on
+# one), so the test's copy of the matcher reads every rule as bash does. A
+# path no rule names is `full`, and so is an empty change, a diff that
+# cannot be read and any error of the script: an unknown path runs
+# everything.
+#
+# The classes apply only to a pull request into `main`: one into any other
+# branch runs `full`, since the checks it leaves on its head commit would
+# also count for a pull request of the same head into `main`.
+#
+# A change set runs the union of the jobs of its classes. `prose` is text
+# nothing compiles in and no test reads beyond the prose lint; a document
+# that is compiled in, packed into a crate or opened by a test is
+# `docs-read`. ci_paths_test fails when an `include_str!` target, an embedded
+# folder or a file a Rust source opens from the repository is classified
+# `prose`, and when a tracked path reaches no explicit rule. The prose job
+# runs the prose lint alone; test-linux runs it with the whole suite, so a
+# class that runs test-linux does not name prose.
+
+jobs full web lint crates msrv test_linux journal_corpus test_macos
+jobs web web lint crates test_linux
+jobs docs-read test_linux crates
+jobs prose prose
+
+# Documents compiled into the binaries (crates/apb-mcp/embedded links,
+# include_str! in apb-cli) or read by tests.
+docs/AGENT-SETUP.md docs-read
+docs/HOWTO-authoring.md docs-read
+docs/HOWTO-interview.md docs-read
+docs/FEEDBACK-LOOP.md docs-read
+docs/MCP.md docs-read
+docs/HOST-INTEGRATION.md docs-read
+docs/TRIGGERS.md docs-read
+llms.txt docs-read
+
+# Every other document.
+docs/ prose
+openspec/ prose
+README.md prose
+CHANGELOG.md prose
+CONTRIBUTING.md prose
+MAINTAINERS.md prose
+RELEASE-CHECKLIST.md prose
+SECURITY.md prose
+CLAUDE.md prose
+AGENTS.md prose
+DCO prose
+skills-lock.json prose
+.coderabbit.yaml prose
+.github/ISSUE_TEMPLATE/ prose
+.github/PULL_REQUEST_TEMPLATE.md prose
+.github/CODEOWNERS prose
+
+# The dashboard's dependencies and bundler settings: the macOS jobs install
+# and run their platform's own native packages, so they run everything.
+web/package.json full
+web/bun.lock full
+web/vite.config.ts full
+
+# The dashboard alone. Its tests read fixtures under crates/, which are
+# `full`, and `full` runs the web job too.
+web/ web
+
+# Everything that builds, tests, packs or runs CI. Listed so a new top-level
+# path fails ci_paths_test until someone classifies it.
+crates/ full
+bundled/ full
+connectors/ full
+examples/ full
+assets/ full
+scripts/ full
+.apb/ full
+.config/ full
+.github/ full
+Cargo.toml full
+Cargo.lock full
+rust-toolchain.toml full
+deny.toml full
+about.toml full
+about.hbs full
+dist-workspace.toml full
+LICENSE full
+THIRD-PARTY-NOTICES.txt full
+.gitignore full
