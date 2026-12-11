@@ -55,8 +55,8 @@ dashboard keep the shared write.
   scope, without a non-blank `no_skills_reason`, is refused before
   anything is written: `policy: profile_skills_unchosen`, a `detail` that
   lists up to 12 ranked candidates with their descriptions, and
-  `skill_candidates`. With no skill available the write goes through as
-  before. On an update the empty list would replace the skills the
+  `skill_candidates`. With no skill available and every skills directory
+  listable the write goes through as before. On an update the empty list would replace the skills the
   stored profile grants, so it is refused while that profile grants any:
   the refusal carries `current_skills`, leads its `detail` with them and
   lists them first among the candidates; `no_skills_reason` removes
@@ -73,9 +73,9 @@ dashboard keep the shared write.
   move inside it; a name that is not a valid skill name is echoed cut to
   64 characters with no closest names. The remedy for a skill under
   `.claude/skills` is to move or copy its directory into the matching
-  `.agents/skills` (a link from `.claude/skills` back to it keeps the
-  agent's view); a link from `.agents/skills` into `.claude/skills` leads
-  out of the skills root and is refused.
+  skills directory (the project's `.agents/skills`, or `skills_dir` of
+  `.apb/config.yaml` when set, or the global `~/.agents/skills`; a link
+  from `.claude/skills` back to it keeps the agent's view); APB refuses a skill link whose target leaves the skills root, such as a link from the skills directory into `.claude/skills`.
 - The skill choice is decided inside the shared write, under the
   profile's lock, after the name, the scope, the existence and
   `expected_digest` checks and the strict parse of the stored profile,
@@ -84,8 +84,13 @@ dashboard keep the shared write.
 - More than six skills add a warning.
 - `skills` stays a list of plain names through MCP, resolved with scope
   `auto`; the `{name, scope}` form of `profile.yaml` is not offered there.
-- The `skills` argument and the tool description say that empty means no
-  skills, that names must come from APB's skill directories, and that
+- APB binds and snapshots only the skills a profile names, so an empty
+  list binds none (on a node without isolation a claude executor still loads the project's own `.claude/skills`; an isolated node sees only the profile's skills). A skills directory that exists but cannot be listed
+  is reported in `skills_list`'s `warning` and makes the empty-list
+  refusal fire, since a name under it may still bind. A refused project
+  `skills_dir` supersedes it: the warning names only the refusal.
+- The `skills` argument and the tool description say that an empty list
+  binds no skills, that names must come from APB's skill directories, and that
   zero is valid with `no_skills_reason`.
 
 D4. `profile_list` adds `available_skills`: `total`, up to 15 project

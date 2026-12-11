@@ -1097,8 +1097,10 @@ pub struct ProfileWriteArgs {
     pub description: String,
     #[serde(default)]
     pub soul_md: String,
-    /// The skills the role is granted, by name. Empty means the role runs
-    /// with NO skills. Choose the few the role needs (typically 1 to 4)
+    /// The skills APB binds and snapshots for the role, by name. Empty binds
+    /// NO skills (on a node without isolation a claude executor still loads
+    /// the project's own .claude/skills; an isolated node sees only the
+    /// profile's skills). Choose the few the role needs (typically 1 to 4)
     /// from skills_list or the skill_candidates of an earlier answer. Each
     /// name must exist in APB's skill directories (the project's
     /// .agents/skills or its skills_dir, the global ~/.agents/skills); do
@@ -1107,7 +1109,8 @@ pub struct ProfileWriteArgs {
     #[serde(default)]
     pub skills: Vec<String>,
     /// One sentence why this role needs no skills, when `skills` is empty
-    /// while skills are available. Not stored in the profile.
+    /// while skills are available, a skills directory cannot be listed, or
+    /// an update would drop the skills the profile grants. Not stored.
     #[serde(default)]
     pub no_skills_reason: Option<String>,
     pub agent: String,

@@ -37,7 +37,7 @@ const PROJECT_NAMES: usize = 15;
 
 /// Where APB resolves skills from, said once on every surface that lists
 /// them.
-pub const WHERE_SKILLS_RESOLVE: &str = "APB resolves skills only from the project's .agents/skills (or the skills_dir of .apb/config.yaml) and the global ~/.agents/skills. A skill that lives only under .claude/skills, ~/.claude/skills or in a plugin is not bindable until its directory is moved or copied into the matching .agents/skills; a link from .claude/skills/<name> back to it keeps the agent's own view, while a link from .agents/skills to .claude/skills leads out of the skills root and is refused.";
+pub const WHERE_SKILLS_RESOLVE: &str = "APB resolves skills only from the project's .agents/skills (or the skills_dir of .apb/config.yaml) and the global ~/.agents/skills. A skill that lives only under .claude/skills, ~/.claude/skills or in a plugin is not bindable until its directory is moved or copied into the matching skills directory: the project skills directory (.agents/skills, or skills_dir of .apb/config.yaml when set) or the global ~/.agents/skills; a link from .claude/skills/<name> back to it keeps the agent's own view, while APB refuses a skill link whose target leaves the skills root, such as a link from the skills directory into .claude/skills.";
 
 fn profile_scope(scope: &str) -> Result<ProfileScope, ToolError> {
     match scope {
@@ -73,10 +73,26 @@ pub fn skills_list(
         "omitted": ranked.omitted,
         "note": WHERE_SKILLS_RESOLVE,
     });
+    // A refused project skills_dir supersedes a directory that cannot be
+    // listed: no skill of a project profile resolves then, and
+    // `unlistable_dirs` reports nothing.
     if let Some(refusal) = skills::skills_dir_refusal(root, scope) {
         out["warning"] = json!(refused_dir(&refusal));
+    } else {
+        let unlistable = skills::unlistable_dirs(root, scope);
+        if !unlistable.is_empty() {
+            out["warning"] = json!(unlistable_text(&unlistable));
+        }
     }
     Ok(out)
+}
+
+/// What skills directories that cannot be listed mean for the inventory.
+fn unlistable_text(dirs: &[String]) -> String {
+    format!(
+        "the skills directory {} could not be listed: its skills are not shown here, though a name under it may still bind",
+        dirs.join(" and ")
+    )
 }
 
 /// What a refused project `skills_dir` means for a project profile.
@@ -142,7 +158,10 @@ pub fn unchosen_refusal(
     let scope = profile_scope(scope).ok()?;
     // Empty while the project skills_dir is refused: nothing would resolve.
     let inventory = skills::list_available(root, scope);
-    if inventory.is_empty() && current.is_empty() {
+    // A directory that cannot be listed may hold skills: refuse rather than
+    // take it for empty.
+    let unlistable = skills::unlistable_dirs(root, scope);
+    if inventory.is_empty() && current.is_empty() && unlistable.is_empty() {
         return None;
     }
     let (candidates, omitted) = candidates(role, current, &inventory);
@@ -159,9 +178,16 @@ pub fn unchosen_refusal(
         String::new()
     };
     let mut detail = if current.is_empty() {
+        let available = if inventory.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", and {} skills are available in its scope",
+                inventory.len()
+            )
+        };
         format!(
-            "an empty skills list grants this profile NO skills at run time, and {} skills are available in its scope; nothing was written.",
-            inventory.len()
+            "an empty skills list binds NO skills to this profile: APB grants its role none of its own (on a node without isolation a claude executor still loads the project's own .claude/skills; an isolated node sees only the profile's skills){available}; nothing was written."
         )
     } else {
         let names: Vec<String> = current.iter().map(|n| format!("`{n}`")).collect();
@@ -170,6 +196,12 @@ pub fn unchosen_refusal(
             names.join(", ")
         )
     };
+    if !unlistable.is_empty() {
+        detail.push_str(&format!(
+            " The skills directory {} could not be listed, so no candidates from it can be shown, though a name under it may still bind.",
+            unlistable.join(" and ")
+        ));
+    }
     if !lines.is_empty() {
         detail.push_str(&format!(" Candidates{more}: {}.", lines.join("; ")));
     }
@@ -190,17 +222,21 @@ pub fn unchosen_refusal(
 }
 
 /// At most [`CANDIDATES`] skills to offer: the profile's current skills
-/// that are available, then the rest ranked against `role`; and how many
-/// were left out.
+/// that are available, each once in stored order, then the rest ranked
+/// against `role`; and how many were left out.
 fn candidates(
     role: &str,
     current: &[String],
     inventory: &[AvailableSkill],
 ) -> (Vec<AvailableSkill>, usize) {
-    let mut out: Vec<AvailableSkill> = current
-        .iter()
-        .filter_map(|n| inventory.iter().find(|s| &s.name == n).cloned())
-        .collect();
+    let mut out: Vec<AvailableSkill> = Vec::new();
+    for name in current {
+        if !out.iter().any(|s| &s.name == name)
+            && let Some(s) = inventory.iter().find(|s| &s.name == name)
+        {
+            out.push(s.clone());
+        }
+    }
     let rest: Vec<AvailableSkill> = inventory
         .iter()
         .filter(|s| !current.contains(&s.name))
@@ -279,7 +315,7 @@ fn unresolved(root: &Path, scope: ProfileScope, name: &str, error: &ProfileError
                 t
             }
             ProfileError::ScopeForbidden(why) => format!(
-                "skill `{name}` cannot be bound: {why}. A link that leads out of the skills root is refused: move or copy the skill directory into one of the skills directories APB reads ({looked}) instead; a link from .claude/skills back to it keeps the agent's own view."
+                "skill `{name}` cannot be bound: {why}. APB refuses a skill link whose target leaves the skills root: move or copy the skill directory into one of the skills directories APB reads ({looked}) instead; a link from .claude/skills back to it keeps the agent's own view."
             ),
             other => format!("skill `{name}` cannot be bound: {other}."),
         }
@@ -322,7 +358,7 @@ fn claude_hints(root: &Path, dirs: &[(ProfileScope, PathBuf)], name: &str) -> St
         && has_entry(&claude_project, name)
     {
         text.push_str(&format!(
-            " It exists under {}, which APB does not read: to bind it, move or copy the skill directory into {project_dir}; a link from {} back to it keeps the agent's own view (a link the other way leads out of the skills root and is refused). A claude executor loads the project's .claude/skills on its own anyway.",
+            " It exists under {}, which APB does not read: to bind it, move or copy the skill directory into {project_dir}; a link from {} back to it keeps the agent's own view (APB refuses a skill link whose target leaves the skills root, so a link the other way is refused). On a node without isolation a claude executor loads the project's .claude/skills on its own anyway; an isolated node sees only the profile's skills.",
             claude_project.display(),
             claude_project.join(name).display()
         ));
@@ -333,7 +369,7 @@ fn claude_hints(root: &Path, dirs: &[(ProfileScope, PathBuf)], name: &str) -> St
         let global = skills::global_skills_dir()
             .map_or("~/.agents/skills".to_string(), |d| d.display().to_string());
         text.push_str(&format!(
-            " It exists under {}, which APB does not read: to bind it, move or copy the skill directory into {global}; a link from {} back to it keeps the agent's own view (a link the other way leads out of the skills root and is refused).",
+            " It exists under {}, which APB does not read: to bind it, move or copy the skill directory into {global}; a link from {} back to it keeps the agent's own view (APB refuses a skill link whose target leaves the skills root, so a link the other way is refused).",
             home_claude.display(),
             home_claude.join(name).display()
         ));

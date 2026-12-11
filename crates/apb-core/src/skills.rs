@@ -186,6 +186,26 @@ pub fn list_available_names(root: &Path, profile_scope: ProfileScope) -> Vec<Ava
     listing(root, profile_scope, false)
 }
 
+/// The skills directories of a profile of `profile_scope` that exist but
+/// cannot be listed (anything but a missing directory), each as `<path>
+/// (<error>)`. The listing reads them as empty, while a skill under them
+/// still resolves by name. Empty while the project `skills_dir` is
+/// refused.
+pub fn unlistable_dirs(root: &Path, profile_scope: ProfileScope) -> Vec<String> {
+    if skills_dir_refusal(root, profile_scope).is_some() {
+        return Vec::new();
+    }
+    search_dirs(root, profile_scope)
+        .into_iter()
+        .filter_map(|(_, dir)| match std::fs::read_dir(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Some(format!("{} ({e})", dir.display()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn listing(root: &Path, profile_scope: ProfileScope, describe: bool) -> Vec<AvailableSkill> {
     if skills_dir_refusal(root, profile_scope).is_some() {
         return Vec::new();

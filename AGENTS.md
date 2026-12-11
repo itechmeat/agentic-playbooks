@@ -990,7 +990,8 @@ one supervisor policy reader (`candidate/policy.rs`), the pure statistics
   `profile_list`, and the checks of the MCP `profile_write`
   (`profile_tools::profile_write_chosen`: a diagnostic refusal of a name APB
   cannot bind, `profile_skills_unchosen` for an empty list while skills are
-  available or the updated profile grants skills, and no
+  available, a skills directory cannot be listed or the updated profile
+  grants skills, and no
   `no_skills_reason`, a warning above six); setup, the HTTP
   API and the dashboard write without them. `setup/` is agent-first setup (`plan` the
   read-only plan with its digest over the actions and their observed
