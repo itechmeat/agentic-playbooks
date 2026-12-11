@@ -378,6 +378,124 @@ fn every_exclusion_names_a_tracked_file() {
     }
 }
 
+/// Two tracked paths that differ only by letter case are one file on a
+/// case-insensitive checkout (macOS): one overwrites the other there, while
+/// the Linux jobs that a documents-only change runs see both.
+#[test]
+fn no_two_tracked_paths_differ_only_by_letter_case() {
+    let Some(files) = tracked_files(&repo_root()) else {
+        return;
+    };
+    let mut seen: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut clashes = Vec::new();
+    for file in &files {
+        // The file and every folder above it.
+        let mut prefix = String::new();
+        for (i, part) in file.split('/').enumerate() {
+            if i > 0 {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            let key = prefix.to_lowercase();
+            match seen.get(&key) {
+                Some(other) if *other != prefix => clashes.push(format!("{other} and {prefix}")),
+                Some(_) => {}
+                None => {
+                    seen.insert(key, prefix.clone());
+                }
+            }
+        }
+    }
+    clashes.sort();
+    clashes.dedup();
+    assert!(
+        clashes.is_empty(),
+        "tracked paths that differ only by letter case:\n{}",
+        clashes.join("\n")
+    );
+}
+
+/// The documents classified `docs-read` in `.github/ci-paths.txt` are
+/// compiled in or read by tests, but a change to them alone skips the macOS
+/// leg. A link there could point at something only Linux has, so each is a
+/// regular file in the index and on disk.
+#[test]
+fn every_docs_read_document_is_a_regular_file() {
+    let root = repo_root();
+    let Some(files) = tracked_files(&root) else {
+        return;
+    };
+    let rules = std::fs::read_to_string(root.join(".github/ci-paths.txt")).expect("ci-paths.txt");
+    let mut named = Vec::new();
+    for line in rules.lines() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.len() != 2 || words[0] == "jobs" || words[1] != "docs-read" {
+            continue;
+        }
+        let pattern = words[0];
+        assert!(
+            !pattern.contains(['*', '?']),
+            "a docs-read rule names a file or a folder: {line}"
+        );
+        let matched: Vec<&String> = files
+            .iter()
+            .filter(|f| match pattern.strip_suffix('/') {
+                Some(dir) => f.starts_with(&format!("{dir}/")),
+                None => *f == pattern,
+            })
+            .collect();
+        assert!(
+            !matched.is_empty(),
+            "a docs-read rule names no tracked file: {line}"
+        );
+        named.extend(matched);
+    }
+    assert!(!named.is_empty(), "ci-paths.txt names docs-read documents");
+    let mut cmd = Command::new("git");
+    for (k, _) in std::env::vars_os() {
+        if k.as_encoded_bytes().starts_with(b"GIT_") {
+            cmd.env_remove(k);
+        }
+    }
+    // Literal pathspecs: a tracked name with glob or magic characters
+    // names only itself.
+    let out = cmd
+        .args(["--literal-pathspecs", "-c", "safe.directory=*", "-C"])
+        .arg(&root)
+        .args(["ls-files", "-s", "-z", "--"])
+        .args(&named)
+        .output()
+        .expect("git ls-files -s");
+    assert!(out.status.success(), "git ls-files -s failed");
+    let listing = String::from_utf8(out.stdout).expect("utf-8");
+    let mut problems = Vec::new();
+    let mut listed = std::collections::BTreeSet::new();
+    for entry in listing.split('\0').filter(|e| !e.is_empty()) {
+        let (meta, path) = entry.split_once('\t').expect("mode and path");
+        let mode = meta.split(' ').next().unwrap_or_default();
+        if mode != "100644" && mode != "100755" {
+            problems.push(format!("{path}: mode {mode} in the index"));
+        }
+        listed.insert(path.to_string());
+    }
+    for path in &named {
+        if !listed.contains(path.as_str()) {
+            problems.push(format!("{path}: not in the index listing"));
+        }
+    }
+    for path in &named {
+        match std::fs::symlink_metadata(root.join(path)) {
+            Ok(m) if m.file_type().is_file() => {}
+            Ok(_) => problems.push(format!("{path}: not a regular file on disk")),
+            Err(e) => problems.push(format!("{path}: {e}")),
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
 #[test]
 fn markdown_prose_leaves_code_comments_and_links_out() {
     let text = "Done!\n\

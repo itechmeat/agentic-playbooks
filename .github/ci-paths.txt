@@ -22,10 +22,11 @@
 # nothing compiles in and no test reads beyond the prose lint; a document
 # that is compiled in, packed into a crate or opened by a test is
 # `docs-read`. ci_paths_test fails when an `include_str!` target, an embedded
-# folder or a file a Rust source opens from the repository is classified
-# `prose`, and when a tracked path reaches no explicit rule. The prose job
-# runs the prose lint alone; test-linux runs it with the whole suite, so a
-# class that runs test-linux does not name prose.
+# folder, a link under crates/, a file a crate's manifest packs or a file a
+# Rust source opens from the repository is in a class that does not run
+# test_linux and crates, and when a tracked path reaches no explicit rule.
+# The prose job runs the prose lint alone; test-linux runs it with the
+# whole suite, so a class that runs test-linux does not name prose.
 
 jobs full web lint crates msrv test_linux journal_corpus test_macos
 jobs web web lint crates test_linux

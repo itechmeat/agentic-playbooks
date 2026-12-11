@@ -18,8 +18,9 @@ targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-
 # Whether to install an updater program
 install-updater = true
 github-build-setup = "../build-setup.yml"
-# The release test gate, one matrix leg per shipped OS (Linux, macOS arm,
-# macOS Intel). As a local-artifacts job it runs next to the platform builds
+# The release test gate, a Linux and a macOS arm leg (the macOS Intel target
+# is built and shipped, but its tests do not run in the gate). As a
+# local-artifacts job it runs next to the platform builds
 # on every publishing run, and the generated host job refuses to publish
 # unless it finished with success (a failed leg fails the job; a failed gate
 # is not "skipped"). As a plan job its failure only skipped the builds, which

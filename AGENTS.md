@@ -1985,8 +1985,9 @@ Pushing a tag `vX.Y.Z` triggers the release workflow: it builds the shell
 installer, the Homebrew formula (tap `itechmeat/homebrew-agentic-playbooks`),
 and archives for the configured targets. A test gate (fmt, clippy, nextest,
 doctests, and a check that `docs/release-notes/<tag>.md` exists) runs as a
-local-artifacts job next to the builds, one matrix leg per shipped OS (Linux,
-macOS arm, macOS Intel), while the build legs only build; the host job that
+local-artifacts job next to the builds, with a Linux and a macOS arm leg (the
+macOS Intel target is still built and shipped, but its tests do not run in the
+gate), while the build legs only build; the host job that
 creates the release requires the gate job to succeed, so a failing gate leg
 blocks publishing. The host job attests every artifact
 (`github-attestations`, keyless build provenance) before creating the release.
@@ -2037,11 +2038,13 @@ and every push to main. The classes apply only to a pull request into
 `main`: one into any other branch runs `full` too, since the checks it
 leaves on its head commit would count for a pull request of that head into
 `main`. Nothing an earlier run printed is read. A draft
-leaves the macOS leg out only when the GitHub API says it is a draft now
-(a read that fails counts as ready), and such a run fails
-`build-and-test` ("draft: the macOS tests did not run"), so a draft's run
-gives quick results but never satisfies the ruleset; marking it ready
-(`ready_for_review`) starts a run that includes the leg. The required
+whose change wants the macOS leg leaves it out only when the GitHub API
+says it is a draft now (a read that fails counts as ready), and such a run
+fails `build-and-test` ("draft: the macOS tests did not run"), so it gives
+quick results but never satisfies the ruleset; marking it ready
+(`ready_for_review`) starts a run that includes the leg. A draft whose
+change wants no macOS leg (a `prose`, `docs-read` or `web` change) leaves
+nothing out, and its run passes as a ready one would. The required
 `build-and-test` runs under `always()`, also in a cancelled run, and passes
 exactly a wanted job that succeeded or an unwanted job that was skipped,
 with at least one wanted job run. A new top-level path fails
