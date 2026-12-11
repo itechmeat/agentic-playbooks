@@ -4,8 +4,9 @@
 //!
 //! A path classified too low skips a job its change needed, and nothing
 //! else would notice: every tracked path must reach an explicit rule, and
-//! nothing compiled in, embedded or opened from the repository by a Rust
-//! source may be `prose`. Those checks read the rules through a copy of the
+//! everything compiled in, embedded, packed into a crate or opened from the
+//! repository by a Rust source must be in a class that runs the Linux tests
+//! and the crate check. Those checks read the rules through a copy of the
 //! script's matcher in this file, so they run on every platform. The script
 //! needs bash 4 and GNU timeout, so the tests that run it (the matcher
 //! against this copy, the fail-closed inputs, the draft rule and the
@@ -278,9 +279,17 @@ fn the_rules_name_every_job_the_script_and_the_workflow_know() {
 // (`dir.path().join("CLAUDE.md")`) or a message that names a document
 // reads nothing from the repository.
 
-/// `(byte offset, content)` of every string literal; `code` is the source
-/// with comments blanked, for the context before a literal.
-fn literals(src: &str) -> (Vec<(usize, String)>, String) {
+/// One string literal: where it starts (its quote or `r`), where it ends
+/// (after its closing quote) and its content.
+struct Lit {
+    at: usize,
+    end: usize,
+    text: String,
+}
+
+/// Every string literal; `code` is the source with comments blanked, for
+/// the context before a literal.
+fn literals(src: &str) -> (Vec<Lit>, String) {
     let b = src.as_bytes();
     let mut code = b.to_vec();
     let mut out = Vec::new();
@@ -305,7 +314,9 @@ fn literals(src: &str) -> (Vec<(usize, String)>, String) {
             }
             b'\'' => {
                 if b.get(i + 1) == Some(&b'\\') {
-                    i += 2;
+                    // Past the quote, the backslash and the escaped
+                    // character, so `'\''` ends at its own closing quote.
+                    i += 3;
                     while i < b.len() && b[i] != b'\'' {
                         i += 1;
                     }
@@ -333,8 +344,13 @@ fn literals(src: &str) -> (Vec<(usize, String)>, String) {
                 let close = format!("\"{}", "#".repeat(hashes));
                 let start = j + 1;
                 let end = src[start..].find(&close).map_or(b.len(), |e| start + e);
-                out.push((i, src[start..end].to_string()));
-                i = (end + close.len()).min(b.len());
+                let after = (end + close.len()).min(b.len());
+                out.push(Lit {
+                    at: i,
+                    end: after,
+                    text: src[start..end].to_string(),
+                });
+                i = after;
             }
             b'"' => {
                 let start = i + 1;
@@ -343,7 +359,11 @@ fn literals(src: &str) -> (Vec<(usize, String)>, String) {
                     j += if b[j] == b'\\' { 2 } else { 1 };
                 }
                 let end = j.min(b.len());
-                out.push((i, src[start..end].to_string()));
+                out.push(Lit {
+                    at: i,
+                    end: (end + 1).min(b.len()),
+                    text: src[start..end].to_string(),
+                });
                 i = end + 1;
             }
             _ => i += 1,
@@ -367,39 +387,133 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
+/// `code[from..to]` without whitespace, `from` moved to a char boundary.
+fn squeezed(code: &str, from: usize, to: usize) -> String {
+    let to = to.min(code.len());
+    let from = (from.min(to)..to)
+        .find(|i| code.is_char_boundary(*i))
+        .unwrap_or(to);
+    code[from..to]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect()
+}
+
+/// The last `n` characters of `code[..at]` that are not whitespace, however
+/// much whitespace (a blanked comment included) sits between them.
+fn tokens_before(code: &str, at: usize, n: usize) -> String {
+    let at = (0..=at.min(code.len()))
+        .rev()
+        .find(|i| code.is_char_boundary(*i))
+        .unwrap_or(0);
+    let mut tail: Vec<char> = code[..at]
+        .chars()
+        .rev()
+        .filter(|c| !c.is_whitespace())
+        .take(n)
+        .collect();
+    tail.reverse();
+    tail.into_iter().collect()
+}
+
+/// The `include_str!` and `include_bytes!` targets of a source, relative to
+/// its folder: a literal, or a `concat!` of literals only. Each is
+/// `(first literal, last literal, path)`.
+fn include_targets(lits: &[Lit], code: &str) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < lits.len() {
+        // Long enough for the longest form, `include_bytes!(concat!(`.
+        let before = tokens_before(code, lits[k].at, 32);
+        let direct = before.ends_with("include_str!(") || before.ends_with("include_bytes!(");
+        let concat = before.ends_with("include_str!(concat!(")
+            || before.ends_with("include_bytes!(concat!(");
+        if !direct && !concat {
+            k += 1;
+            continue;
+        }
+        let mut path = lits[k].text.clone();
+        let mut last = k;
+        if concat {
+            while last + 1 < lits.len() && squeezed(code, lits[last].end, lits[last + 1].at) == ","
+            {
+                last += 1;
+                path.push_str(&lits[last].text);
+            }
+            let next = lits.get(last + 1).map_or(code.len(), |l| l.at);
+            let rest = squeezed(code, lits[last].end, next);
+            if !(rest.starts_with(')') || rest.starts_with(",)")) {
+                // A part that is not a literal: nothing to resolve.
+                k = last + 1;
+                continue;
+            }
+        }
+        out.push((k, last, path));
+        k = last + 1;
+    }
+    out
+}
+
+/// `(source, name)`: a literal in a source that anchors paths at the
+/// repository or its crate, equal to a tracked path, that names a scratch
+/// file the source writes in a folder of its own, never one it reads from
+/// the repository.
+const SCRATCH: [(&str, &str); 1] = [
+    // A scratch project's README.
+    ("crates/apb-cli/tests/suite/eval_cli_test.rs", "README.md"),
+];
+
 /// The paths a Rust file's literals open, absolute but not yet resolved.
 fn opened_paths(root: &Path, file: &Path, src: &str, tracked: &BTreeSet<String>) -> Vec<PathBuf> {
     let (lits, code) = literals(src);
+    let dir = file.parent().expect("dir");
     let crate_dir = {
-        let mut d = file.parent().expect("dir").to_path_buf();
+        let mut d = dir.to_path_buf();
         while !d.join("Cargo.toml").exists() && d.pop() && d.starts_with(root) {}
         d
     };
     let mut out = Vec::new();
-    for (k, (at, lit)) in lits.iter().enumerate() {
-        if lit.is_empty() || lit.chars().any(char::is_whitespace) || lit == "CARGO_MANIFEST_DIR" {
+    let mut in_include = vec![false; lits.len()];
+    for (first, last, path) in include_targets(&lits, &code) {
+        out.push(dir.join(path));
+        in_include[first..=last].fill(true);
+    }
+    // A file that anchors a path at the repository or its crate may bind
+    // the anchor or the name first and join them later (`let root =
+    // repo_root();`, `const DOC: &str = "docs/X.md";`): there, every
+    // literal that names a tracked file is a read.
+    let anchored = ["repo_root(", "workspace_root(", "CARGO_MANIFEST_DIR"]
+        .iter()
+        .any(|a| code.contains(a));
+    for (k, lit) in lits.iter().enumerate() {
+        let (at, text) = (lit.at, lit.text.as_str());
+        if in_include[k]
+            || text.is_empty()
+            || text.chars().any(char::is_whitespace)
+            || text == "CARGO_MANIFEST_DIR"
+        {
             continue;
+        }
+        let name = text.trim_start_matches("./");
+        let scratch = SCRATCH
+            .iter()
+            .any(|(source, n)| *n == name && file.ends_with(source));
+        if anchored && tracked.contains(name) && !scratch {
+            out.push(root.join(name));
         }
         // The statement before the literal, at most 600 bytes of it.
         let from = at.saturating_sub(600);
-        let mut from = (from..*at)
-            .find(|i| code.is_char_boundary(*i))
-            .unwrap_or(*at);
-        if let Some(semi) = code[from..*at].rfind(';') {
+        let mut from = (from..at).find(|i| code.is_char_boundary(*i)).unwrap_or(at);
+        if let Some(semi) = code[from..at].rfind(';') {
             from += semi + 1;
         }
-        let ctx = &code[from..*at];
-        let before: String = ctx.chars().filter(|c| !c.is_whitespace()).collect();
-        if before.ends_with("include_str!(") || before.ends_with("include_bytes!(") {
-            out.push(file.parent().expect("dir").join(lit));
-            continue;
-        }
+        let ctx = &code[from..at];
         // Only the end of a chain is opened: `.join("docs").join("X.md")`
         // opens X.md, not the folder.
-        let next = lits.get(k + 1).map_or(code.len(), |(a, _)| *a);
-        let after: String = code[(at + lit.len() + 2).min(next)..next]
+        let next = lits.get(k + 1).map_or(code.len(), |l| l.at);
+        let after: String = squeezed(&code, lit.end.min(next), next)
             .chars()
-            .filter(|c| !c.is_whitespace() && *c != ')')
+            .filter(|c| *c != ')')
             .collect();
         if after.starts_with(".join(") || after == "," {
             continue;
@@ -407,9 +521,9 @@ fn opened_paths(root: &Path, file: &Path, src: &str, tracked: &BTreeSet<String>)
         // The literals of the statement after an anchor, joined in order.
         let joined = |anchor_at: usize, base: &Path| -> PathBuf {
             let mut p = base.to_path_buf();
-            for (a, l) in &lits[..=k] {
-                if *a > anchor_at && !l.is_empty() && l != "CARGO_MANIFEST_DIR" {
-                    p.push(l.trim_start_matches('/'));
+            for l in &lits[..=k] {
+                if l.at > anchor_at && !l.text.is_empty() && l.text != "CARGO_MANIFEST_DIR" {
+                    p.push(l.text.trim_start_matches('/'));
                 }
             }
             p
@@ -432,14 +546,83 @@ fn opened_paths(root: &Path, file: &Path, src: &str, tracked: &BTreeSet<String>)
             "canonicalize(",
             "exists(",
         ];
-        if lit.contains('/')
-            && tracked.contains(lit.trim_start_matches("./"))
-            && OPENS.iter().any(|o| ctx.contains(o))
-        {
-            out.push(root.join(lit));
+        if text.contains('/') && tracked.contains(name) && OPENS.iter().any(|o| ctx.contains(o)) {
+            out.push(root.join(name));
         }
     }
     out
+}
+
+/// The files a crate's manifest packs from outside `src/`: its `readme`
+/// and the plain entries of its `include` (a `dir/**` entry is the folder),
+/// relative to the crate. Only the `[package]` table counts, an `include`
+/// array is read to its closing `]` across lines, and a `#` comment outside
+/// a quoted string is ignored.
+fn manifest_packs(manifest: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut table = "";
+    let mut open: Option<String> = None;
+    for raw in manifest.lines() {
+        let line = &raw[..unquoted(raw, '#').unwrap_or(raw.len())];
+        let line = line.trim();
+        if let Some(array) = open.as_mut() {
+            array.push_str(line);
+            array.push('\n');
+            if unquoted(line, ']').is_some() {
+                quoted_entries(array, &mut out);
+                open = None;
+            }
+            continue;
+        }
+        if line.starts_with('[') {
+            table = line;
+            continue;
+        }
+        if table != "[package]" {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "readme" => quoted_entries(value, &mut out),
+            "include" if unquoted(value, ']').is_none() => open = Some(value.to_string()),
+            "include" => quoted_entries(value, &mut out),
+            _ => {}
+        }
+    }
+    assert!(open.is_none(), "an include array that does not close");
+    out
+}
+
+/// The byte offset of the first `c` outside a double-quoted string.
+fn unquoted(line: &str, c: char) -> Option<usize> {
+    let mut quoted = false;
+    let mut escaped = false;
+    for (i, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if quoted && ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            quoted = !quoted;
+        } else if !quoted && ch == c {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// The plain quoted entries of a value (a `dir/**` entry is the folder).
+fn quoted_entries(value: &str, out: &mut Vec<String>) {
+    for (i, part) in value.split('"').enumerate() {
+        if i % 2 == 1 {
+            let entry = part.strip_suffix("/**").unwrap_or(part);
+            if !entry.contains(['*', '?', '[']) {
+                out.push(entry.to_string());
+            }
+        }
+    }
 }
 
 /// The tracked files a path covers: itself, or the files below it. A path
@@ -478,7 +661,7 @@ fn the_scan_finds_what_a_source_opens_and_not_what_it_only_names() {
     std::fs::create_dir_all(krate.join("tests")).expect("mkdir");
     std::fs::write(krate.join("Cargo.toml"), "").expect("write");
     let file = krate.join("tests/t.rs");
-    let tracked: BTreeSet<String> = ["docs/A.md", "docs/B.md"]
+    let tracked: BTreeSet<String> = ["docs/A.md", "docs/B.md", "README.md"]
         .into_iter()
         .map(str::to_string)
         .collect();
@@ -499,6 +682,14 @@ fn the_scan_finds_what_a_source_opens_and_not_what_it_only_names() {
         rel("const T: &str = include_str!(\n    \"../../../docs/A.md\"\n);"),
         one("docs/A.md"),
         "a wrapped include_str!"
+    );
+    assert_eq!(
+        rel(&format!(
+            "const T: &str = include_str!(/* {} */ \"../../../docs/B.md\");",
+            "x".repeat(120)
+        )),
+        one("docs/B.md"),
+        "a long block comment before the literal"
     );
     assert_eq!(
         rel("let p = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../docs/A.md\");"),
@@ -537,6 +728,68 @@ fn the_scan_finds_what_a_source_opens_and_not_what_it_only_names() {
             .is_empty(),
         "a scratch file, a comment and a message read nothing"
     );
+    assert_eq!(
+        rel("let root = repo_root();\nlet t = std::fs::read_to_string(root.join(\"README.md\"));"),
+        one("README.md"),
+        "a root file through a bound root"
+    );
+    assert_eq!(
+        rel(
+            "const DOC: &str = \"docs/A.md\";\nfn f() { let _ = fs::read_to_string(repo_root().join(DOC)); }"
+        ),
+        one("docs/A.md"),
+        "a path through a const"
+    );
+    assert_eq!(
+        rel("const T: &str = include_str!(concat!(\"../../../docs/\", \"A.md\"));"),
+        one("docs/A.md"),
+        "an include_str! of a concat! of literals"
+    );
+    assert_eq!(
+        rel("const T: &[u8] = include_bytes!(\"../../../docs/A B.md\");"),
+        one("docs/A B.md"),
+        "an include whose name holds a space"
+    );
+    assert_eq!(
+        rel("let q = ['\\'', '\"'];\nconst T: &str = include_str!(\"../../../docs/B.md\");"),
+        one("docs/B.md"),
+        "an escaped quote char keeps the scan in step"
+    );
+}
+
+#[test]
+fn every_scratch_exception_names_a_literal_of_its_source() {
+    for (source, name) in SCRATCH {
+        let text = std::fs::read_to_string(repo_root().join(source)).expect(source);
+        assert!(
+            literals(&text).0.iter().any(|l| l.text == name),
+            "{source} no longer names {name}: drop the exception"
+        );
+    }
+}
+
+#[test]
+fn only_real_rust_embed_attributes_name_a_folder() {
+    let src = "// #[folder = \"commented\"]\nconst S: &str = \"#[folder = \\\"quoted\\\"]\";\n#[derive(RustEmbed)]\n#[folder = \"real/dir\"]\nstruct A;";
+    assert_eq!(code_folders(src), vec!["real/dir".to_string()]);
+}
+
+#[test]
+fn a_manifest_packs_its_readme_and_plain_include_entries() {
+    let m = "[package]\nname = \"x\"\nreadme = \"README.md\"\ninclude = [\"src/**\", \"embedded/**\", \"LICENSE\", \"a/*.md\"]\n";
+    assert_eq!(
+        manifest_packs(m),
+        ["README.md", "src", "embedded", "LICENSE"].map(str::to_string)
+    );
+}
+
+#[test]
+fn a_manifest_include_array_is_read_across_lines_in_the_package_table_only() {
+    let m = "[package]\nname = \"x\" # \"not/a/path\"\ninclude = [\n  \"src/**\",\n  # \"commented/out\"\n  \"dashboard/**\", # \"also/not\"\n  \"LICENSE\",\n]\n\n[package.metadata.x]\ninclude = [\"elsewhere\"]\n";
+    assert_eq!(
+        manifest_packs(m),
+        ["src", "dashboard", "LICENSE"].map(str::to_string)
+    );
 }
 
 #[test]
@@ -561,9 +814,27 @@ fn nothing_compiled_in_embedded_or_read_by_a_source_is_prose() {
     let mut read: BTreeSet<String> = BTreeSet::new();
     for rel in &files {
         let path = root.join(rel);
-        // The embedded links of every crate: each must resolve.
-        if rel.starts_with("crates/") && rel.contains("/embedded/") {
+        // Every link under crates/ (the embedded links, a crate's LICENSE):
+        // each must resolve.
+        if rel.starts_with("crates/")
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+        {
             read.extend(covered(&root, &files, &path, true));
+        }
+        // What a crate's manifest packs: each must resolve.
+        if rel.starts_with("crates/")
+            && rel.matches('/').count() == 2
+            && rel.ends_with("/Cargo.toml")
+        {
+            let manifest = std::fs::read_to_string(&path).expect("manifest");
+            for entry in manifest_packs(&manifest) {
+                read.extend(covered(
+                    &root,
+                    &files,
+                    &path.parent().expect("dir").join(entry),
+                    true,
+                ));
+            }
         }
         // Every Rust source but this file (its literals are test data) and
         // the prose lint (it reads every document; it is what the prose
@@ -582,17 +853,13 @@ fn nothing_compiled_in_embedded_or_read_by_a_source_is_prose() {
         }
         // An include_str!/include_bytes! target must resolve.
         let (lits, code) = literals(&text);
-        for (at, lit) in &lits {
-            let from = (at.saturating_sub(80)..*at)
-                .find(|i| code.is_char_boundary(*i))
-                .unwrap_or(*at);
-            let before: String = code[from..*at]
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .collect();
-            if before.ends_with("include_str!(") || before.ends_with("include_bytes!(") {
-                covered(&root, &files, &path.parent().expect("dir").join(lit), true);
-            }
+        for (_, _, target) in include_targets(&lits, &code) {
+            read.extend(covered(
+                &root,
+                &files,
+                &path.parent().expect("dir").join(target),
+                true,
+            ));
         }
         // A rust-embed folder must resolve.
         let crate_dir: PathBuf = rel.split('/').take(2).collect();
@@ -613,31 +880,34 @@ fn nothing_compiled_in_embedded_or_read_by_a_source_is_prose() {
             && read.iter().any(|f| f.starts_with("bundled/")),
         "the scan finds what is known to be compiled in or read: {read:?}"
     );
-    let prose: Vec<String> = read
+    // Such a file needs the tests and the crate packing to run on its own
+    // change, whatever its class is called.
+    let needs = set(&["test_linux", "crates"]);
+    let short: Vec<String> = read
         .iter()
-        .filter(|p| rules.class_of(p) == "prose")
+        .filter(|p| {
+            rules
+                .jobs
+                .get(rules.class_of(p))
+                .is_none_or(|jobs| !needs.is_subset(jobs))
+        })
         .map(|p| format!("{p} (rule {})", rules.rule_of(p).map_or("-", |r| &r.0)))
         .collect();
     assert!(
-        prose.is_empty(),
-        "compiled in, embedded or read by a source, so not `prose` in .github/ci-paths.txt:\n{}",
-        prose.join("\n")
+        short.is_empty(),
+        "compiled in, embedded, packed or read by a source, so its class in .github/ci-paths.txt must run test_linux and crates:\n{}",
+        short.join("\n")
     );
 }
 
-/// The `#[folder = "..."]` attributes of rust-embed.
+/// The `#[folder = "..."]` attributes of rust-embed, outside comments and
+/// string literals.
 fn code_folders(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(at) = rest.find("#[folder") {
-        rest = &rest[at + 8..];
-        let Some(q) = rest.find('"') else { break };
-        rest = &rest[q + 1..];
-        if let Some(end) = rest.find('"') {
-            out.push(rest[..end].to_string());
-        }
-    }
-    out
+    let (lits, code) = literals(text);
+    lits.iter()
+        .filter(|l| squeezed(&code, l.at.saturating_sub(40), l.at).ends_with("#[folder="))
+        .map(|l| l.text.clone())
+        .collect()
 }
 
 // The script itself, on Linux (bash 4 and GNU timeout).
@@ -913,6 +1183,44 @@ mod script {
         assert!(!out.draft_skipped);
         let out = parse(&run(&["--draft"], &nul(&["web/src/x.ts"]), &[]));
         assert!(!out.draft_skipped);
+        // An empty change is `full`, so a draft leaves the macOS leg out
+        // and says so: its run fails the aggregate, as any draft's that
+        // wanted the leg does.
+        let out = parse(&run(&["--draft"], &[], &[]));
+        let mut expected = full();
+        expected.remove("test_macos");
+        assert_eq!(out.want, expected);
+        assert!(out.draft_skipped);
+    }
+
+    #[test]
+    fn a_workflow_output_that_cannot_be_written_fails_the_job() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workflow = |args: &[&Path]| {
+            Command::new("bash")
+                .arg(script())
+                .arg("workflow")
+                .args(args)
+                .current_dir(repo_root())
+                .env("EVENT", "push")
+                .stdin(Stdio::null())
+                .output()
+                .expect("run workflow")
+                .status
+        };
+        // An output file in a folder that does not exist: the job fails
+        // (and the aggregate with it) rather than pass with no outputs.
+        let status = workflow(&[&temp.path().join("missing/output")]);
+        assert!(!status.success(), "{status}");
+        // No output file named.
+        assert_eq!(workflow(&[]).code(), Some(2));
+        // The same run with a writable file succeeds.
+        let output = temp.path().join("output");
+        assert!(workflow(&[&output]).success());
+        assert_eq!(
+            parse(&std::fs::read_to_string(&output).expect("output")).want,
+            full()
+        );
     }
 
     // The glue of `workflow` end to end: a scratch repository whose HEAD is

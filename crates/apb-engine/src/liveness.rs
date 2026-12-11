@@ -181,7 +181,9 @@ fn classify(out: Option<PsOutput>) -> Probe {
         // Output we cannot parse: unknown, not dead.
         return Probe::Unknown;
     };
-    if stat.starts_with('Z') {
+    // A zombie (`Z`) or a dead process (`X`, shown for an instant as it
+    // goes) runs nothing any more.
+    if stat.starts_with(['Z', 'X']) {
         return Probe::NotFound;
     }
     Probe::Running(argv.trim().to_string())
@@ -917,6 +919,19 @@ mod tests {
         ));
         // `ps` answering "no such process" is the one case that means dead.
         assert!(matches!(process_probe(u32::MAX), Probe::NotFound));
+    }
+
+    #[test]
+    fn a_zombie_or_dead_process_is_not_running() {
+        let answer = |stdout: &str| {
+            classify(Some(PsOutput {
+                success: true,
+                stdout: stdout.to_string(),
+            }))
+        };
+        assert!(matches!(answer("Z+ [apb] <defunct>"), Probe::NotFound));
+        assert!(matches!(answer("X apb __drive-run"), Probe::NotFound));
+        assert!(matches!(answer("Ss apb __drive-run"), Probe::Running(_)));
     }
 
     #[test]

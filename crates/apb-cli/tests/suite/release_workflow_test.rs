@@ -199,10 +199,11 @@ fn a_release_is_published_only_after_the_test_gate_succeeded() {
 #[test]
 fn the_release_gate_runs_on_every_shipped_os() {
     // The build legs only build, so the gate alone carries the per-platform
-    // checks. Its matrix must keep a Linux leg and a leg on each macOS runner
-    // dist builds on (macos-15 for arm, set in dist-workspace.toml, and
-    // dist 0.32's default macos-15-intel for Intel); dropping one would let
-    // a platform-only break ship.
+    // checks. Its matrix holds exactly two legs: Linux, and macOS arm on the
+    // runner dist builds arm on (macos-15, set in dist-workspace.toml).
+    // Dropping one would let a platform-only break ship. The macOS Intel
+    // target is still built and shipped, but the owner removed its test leg,
+    // so a leg on any other runner fails here too.
     let doc = load(&repo_root().join(".github/workflows/test-gate.yml"));
     let gate = doc
         .get("jobs")
@@ -218,16 +219,24 @@ fn the_release_gate_runs_on_every_shipped_os() {
         .iter()
         .filter_map(|l| l.get("runner").and_then(Value::as_str))
         .collect();
+    assert_eq!(
+        runners.len(),
+        legs.len(),
+        "every gate leg names its runner: {legs:?}"
+    );
+    assert_eq!(
+        runners.len(),
+        2,
+        "the gate has exactly two legs: {runners:?}"
+    );
     assert!(
         runners.iter().any(|r| r.starts_with("ubuntu-")),
         "no Linux gate leg: {runners:?}"
     );
-    for want in ["macos-15", "macos-15-intel"] {
-        assert!(
-            runners.contains(&want),
-            "no gate leg on {want}: {runners:?}"
-        );
-    }
+    assert!(
+        runners.contains(&"macos-15"),
+        "no macOS arm gate leg on macos-15: {runners:?}"
+    );
 
     // Every tag must ship with its reviewed release notes.
     let notes_checked = Release::steps(gate).iter().any(|s| {
@@ -1370,17 +1379,20 @@ fn the_required_check_passes_only_wanted_successes_and_unwanted_skips() {
         let mut cmd = std::process::Command::new("bash");
         cmd.args(["--noprofile", "--norc", "-e", "-c", script]);
         cmd.env(&result_var["changes"], changes);
-        if draft != "missing" {
-            cmd.env(&draft_var, draft);
-        }
+        // A `missing` value is removed, so a variable of the same name in
+        // the test's own environment cannot stand in for it.
+        let set = |cmd: &mut std::process::Command, var: &str, value: &str| {
+            if value == "missing" {
+                cmd.env_remove(var);
+            } else {
+                cmd.env(var, value);
+            }
+        };
+        set(&mut cmd, &draft_var, draft);
         for (job, output) in GATED {
             let (want, result) = state(job);
-            if want != "missing" {
-                cmd.env(&want_var[output], want);
-            }
-            if result != "missing" {
-                cmd.env(&result_var[job], result);
-            }
+            set(&mut cmd, &want_var[output], want);
+            set(&mut cmd, &result_var[job], result);
         }
         cmd.output().expect("run bash").status.success()
     };
@@ -2506,13 +2518,16 @@ fn the_publish_scripts_stay_portable_to_bash_3_2_and_bsd_tools() {
 const TOOLCHAIN_ACTION: &str = "dtolnay/rust-toolchain@";
 
 /// The index of the first step that runs cargo, a repository script (which
-/// runs cargo; `scripts/ci-changes.sh` alone runs only bash, git and gh) or
-/// a dist build, if any.
+/// runs cargo; `scripts/ci-changes.sh` runs only bash, git and gh, so a
+/// step is exempt only when every script it names is that one) or a dist
+/// build, if any.
 fn first_cargo_call(steps: &[&Value]) -> Option<usize> {
     steps.iter().position(|s| {
         let run = run_of(s);
         run.contains("dist build")
-            || (run.contains("scripts/") && !run.trim().starts_with("scripts/ci-changes.sh "))
+            || run
+                .match_indices("scripts/")
+                .any(|(i, _)| !run[i..].starts_with("scripts/ci-changes.sh "))
             || run
                 .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
                 .any(|w| w == "cargo")
@@ -2586,6 +2601,15 @@ fn every_build_and_test_job_installs_the_current_stable_before_cargo() {
     let none: Vec<&Value> = none.as_sequence().expect("steps").iter().collect();
     assert_eq!(first_cargo_call(&none), Some(0));
     assert_eq!(toolchain_install(&none, "stable"), None);
+    // The classifier alone runs no cargo; a step that runs another script
+    // after it does.
+    let steps: Value = yaml_serde::from_str(
+        "- run: scripts/ci-changes.sh workflow \"$GITHUB_OUTPUT\"\n- run: |\n    scripts/ci-changes.sh workflow \"$GITHUB_OUTPUT\"\n    scripts/crates.sh check\n",
+    )
+    .expect("yaml");
+    let steps: Vec<&Value> = steps.as_sequence().expect("steps").iter().collect();
+    assert_eq!(first_cargo_call(&steps[..1]), None);
+    assert_eq!(first_cargo_call(&steps), Some(1));
 }
 
 #[test]

@@ -153,8 +153,9 @@ What is in place now:
   `cargo test --workspace --doc`, because nextest does not run doctests.
   Coverage matches the old `cargo test --workspace`: same selection, and
   `#[ignore]`d tests stay ignored.
-- Every test job carries `timeout-minutes` (30 for the Linux jobs, 45 for
-  the macOS ones, including the macOS legs of the release gate). Reaching a
+- Every test job carries `timeout-minutes` (30 for the Linux jobs, 60 for
+  the macOS ones, including the macOS arm leg of the release gate, its only
+  macOS leg). Reaching a
   job ceiling now means something outside the tests is wrong, since a hung test is caught earlier and by
   name.
 

@@ -17,8 +17,8 @@ permissions:
   contents: read
 
 jobs:
-  # The whole release test gate, one leg per OS the release ships for. The
-  # build legs in release.yml only build; every check that blocks publishing
+  # The whole release test gate: a Linux leg and a macOS arm leg. The build
+  # legs in release.yml only build; every check that blocks publishing
   # runs here, in parallel to them. release.yml calls this workflow as the
   # local-artifacts job `custom-test-gate`, and a failed leg fails that job,
   # so the generated host job (which requires it to be `success`) does not
@@ -26,9 +26,10 @@ jobs:
   #
   # Linux: one leg covers both Linux targets. The gnu and musl build legs ran
   # the same host tests on the same OS, so they only repeated this leg.
-  # macOS: the arm and Intel legs run on the runners dist builds on
-  # (macos-15 and macos-15-intel), so a platform-specific break still stops
-  # the release, now without delaying the build next to it.
+  # macOS: the arm leg runs on the runner dist builds arm on (macos-15), so a
+  # macOS-specific break still stops the release, without delaying the build
+  # next to it. The macOS Intel target is still built and shipped, but its
+  # tests do not run in the gate.
   gate:
     name: gate (${{ matrix.name }})
     strategy:
@@ -56,13 +57,6 @@ jobs:
             # caught far earlier, and by name, by nextest's per-test
             # terminate-after (.config/nextest.toml).
             timeout: 60
-          - name: macos-intel
-            runner: macos-15-intel
-            linux: false
-            # The slowest leg (measured about 17 minutes of checks cold; a
-            # slow runner took 14 minutes of clippy and 16 of test build
-            # alone and hit a 45 minute ceiling with nothing failing).
-            timeout: 90
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout }}
     steps:

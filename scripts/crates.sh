@@ -364,7 +364,7 @@ def lock_entry(lines):
 
 rewrite("Cargo.lock", lock_entry)
 PY
-  cargo metadata --locked --format-version 1 >"${META}" \
+  cargo metadata --locked --format-version 1 >"${META}" 9>&- \
     || die "cargo would change Cargo.lock after the rename; nothing was packaged"
 
   VERSION="$(workspace_version)"
@@ -563,13 +563,33 @@ fresh_verification() {
   fi
 }
 
+# Two checks that share a CARGO_HOME cannot tell their temporary
+# registries apart when they pack the same manifests: one could take the
+# other's unpacked sources for its own and remove them while that one
+# still builds. So a check holds a lock in CARGO_HOME from the list it
+# writes to its last cleanup, released when the script exits. Without
+# flock (macOS) the check runs unlocked, as before.
+hold_check_lock() {
+  command -v flock >/dev/null 2>&1 || return 0
+  local home="${CARGO_HOME:-${HOME}/.cargo}"
+  mkdir -p "${home}"
+  exec 9>"${home}/.crates-sh-check.lock" || die "the check lock in ${home} cannot be opened"
+  flock 9 || die "the check lock in ${home} cannot be taken"
+}
+
 cmd_check() {
   [ "$#" = 0 ] || usage
+  # The lock before the rename: a check that waits for another must not
+  # hold its checkout's manifests renamed while it waits, and two checks
+  # in one checkout must not rewrite or restore them under each other.
+  hold_check_lock
   prepare
   fresh_verification
   # The build directory too: cargo 1.91 and later may keep it apart from
   # the target directory when the environment configures one.
-  CARGO_BUILD_BUILD_DIR="${VERIFY_DIR}" cargo package --workspace --locked --allow-dirty --target-dir "${VERIFY_DIR}"
+  # Without the lock's descriptor, so a server cargo leaves running (a
+  # compiler cache) cannot hold the lock after this script ends.
+  CARGO_BUILD_BUILD_DIR="${VERIFY_DIR}" cargo package --workspace --locked --allow-dirty --target-dir "${VERIFY_DIR}" 9>&-
   remove_own_registry_sources
   # The packages go where every later step and the workflow read them.
   mkdir -p "${TARGET_DIR}/package"

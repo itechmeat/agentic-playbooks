@@ -593,6 +593,24 @@ impl Case {
         stale.into_iter().for_each(std::mem::forget);
     }
 
+    /// Kills a resume that journaled `run_resumed`, once it let go of the
+    /// run's event lock: `run_resumed` is appended under that lock, and a
+    /// resume killed before it returns leaves the lock file behind, which
+    /// a later operation on the saved state takes for a live owner.
+    fn kill_resume(&self, resume: Spawned, run: &str) {
+        let lock = self.run_dir(run).join(apb_engine::run_lock::EVENT_LOCK);
+        let start = Instant::now();
+        while lock.exists() {
+            assert!(
+                start.elapsed() < DEADLINE,
+                "{}: the resume kept the event lock of {run}",
+                self.name
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(resume);
+    }
+
     /// Saves every run directory (the run and its child runs) as the
     /// writer left them.
     fn save(&self) {
@@ -1793,7 +1811,7 @@ fn row14_synthetic_crashed_patch_resume_patch_definitions_from_the_journal() {
     case.wait_journal(&run, "the resume to journal run_resumed", |j| {
         j.len() > before && j[before..].iter().any(|e| e["type"] == "run_resumed")
     });
-    drop(resume);
+    case.kill_resume(resume, &run);
     case.forget_driver(&run);
     case.save();
     // The later patch to C, as the new binary writes one.
@@ -2465,7 +2483,7 @@ fn d6_d8_closed_deferral_old_binaries_resume_with_the_same_routing() {
     case.wait_journal(&run, "the new resume", |j| {
         j.len() > before && j[before..].iter().any(|e| e["type"] == "run_resumed")
     });
-    drop(resume);
+    case.kill_resume(resume, &run);
     case.forget_driver(&run);
     case.save();
 
@@ -3897,7 +3915,7 @@ fn e2_person_only_gate_old_binaries_read_refuse_review_unconsumed_stop() {
             label(&reader),
             summary(&journal)
         );
-        drop(resume);
+        case.kill_resume(resume, &run);
         case.forget_driver(&run);
 
         case.stop(&reader, &run);
@@ -3967,7 +3985,7 @@ fn e3_paused_at_the_gate_old_refuse_new_continues() {
         j.len() > before && j[before..].iter().any(|e| e["type"] == "run_resumed")
     });
     case.waits_for_review(&run);
-    drop(resume);
+    case.kill_resume(resume, &run);
     case.forget_driver(&run);
     let added: Vec<&str> = journal[before..]
         .iter()

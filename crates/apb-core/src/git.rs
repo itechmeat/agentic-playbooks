@@ -330,9 +330,14 @@ impl Repo {
     }
 
     /// `git -C dir status` with [`STATUS_FLAGS`]; the caller adds the rest.
+    /// It takes no optional lock: a status may refresh the index, and the
+    /// index lock it would take then makes a git write running beside it
+    /// (an agent's commit) fail.
     pub fn status(&self, dir: &Path) -> Command {
         let mut cmd = self.command(dir);
-        cmd.arg("status").args(STATUS_FLAGS);
+        cmd.arg("--no-optional-locks")
+            .arg("status")
+            .args(STATUS_FLAGS);
         cmd
     }
 
@@ -514,6 +519,21 @@ mod tests {
         let c = args.iter().position(|a| a == "-C").unwrap();
         assert_eq!(args[c + 1], "/x");
         assert_eq!(c, 1 + HARDENED_SETTINGS.len() * 2);
+    }
+
+    #[test]
+    fn a_status_takes_no_optional_lock() {
+        let repo = Repo {
+            work_tree: PathBuf::from("/x"),
+            git_dir: PathBuf::from("/x/.git"),
+            common_dir: PathBuf::from("/x/.git"),
+            neutral: Vec::new(),
+        };
+        let cmd = repo.status(Path::new("/x"));
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+        let at = |s: &str| args.iter().position(|a| a == s).expect(s);
+        assert!(at("-C") < at("--no-optional-locks"));
+        assert!(at("--no-optional-locks") < at("status"));
     }
 
     #[test]

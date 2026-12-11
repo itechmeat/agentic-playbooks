@@ -13,8 +13,10 @@ on:
 
 # A newer push to a pull request makes the older run worthless, so it is
 # cancelled; so does marking it ready, whose run takes the same group. The
-# cancelled run's `build-and-test` still runs and fails, on the older head
-# only. A run on main is never cancelled: it is the one that saves the
+# cancelled run's `build-and-test` still runs and fails before the newer run
+# starts. After a push that failure is on the older head; after marking it
+# ready (or reopening it) it is on the same head, until the newer run's
+# `build-and-test` replaces it. A run on main is never cancelled: it is the one that saves the
 # cargo caches every pull request restores, and a cancelled save leaves the
 # next pull request compiling from cold.
 concurrency:
@@ -551,8 +553,8 @@ jobs:
           esac
           [ "$ok" = true ]
 
-  # The release gate (test-gate.yml) runs clippy and the suite on macOS arm
-  # and Intel, so a Linux-only assumption in a test (a GNU tool, /proc, the
+  # The release gate (test-gate.yml) runs clippy and the suite on macOS arm,
+  # so a Linux-only assumption in a test (a GNU tool, /proc, the
   # util-linux `setsid` binary) or code that only macOS compiles (and so
   # only lints there) used to surface first on the release tag. This leg
   # runs the same clippy command and the same tests on macOS for every PR
